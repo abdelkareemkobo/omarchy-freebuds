@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "kobo.freebuds",
+  "name": "FreeBuds",
+  "version": "1.2.0",
+  "author": "kobo",
+  "description": "Huawei FreeBuds battery, listening controls, Now Playing, and live mic activity",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "FreeBuds",
+    "description": "Huawei FreeBuds battery, listening controls, Now Playing, and live mic activity",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Huawei FreeBuds desktop controls
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.kobo.FreeBuds
+ExecStart=/usr/bin/python3 -B %h/.config/omarchy/plugins/kobo.freebuds/freebudsd.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=graphical-session.target

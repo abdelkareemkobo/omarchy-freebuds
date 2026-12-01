@@ -1,0 +1,677 @@
+import QtQuick
+import QtQuick.Controls as Controls
+import QtQuick.Layouts
+import Quickshell.Bluetooth
+import qs.Commons as Commons
+import qs.Ui as Ui
+
+Ui.PopupCard {
+  id: panel
+  required property var controller
+  required property var strings
+
+  anchorItem: controller
+  bar: controller.bar
+  owner: controller
+  open: controller.popupOpen
+  contentWidth: fittedContentWidth(dp(410))
+  contentHeight: fittedContentHeight(body.implicitHeight)
+
+  property bool settingsOpen: false
+  readonly property color accent: Commons.Color.accent
+  readonly property color ink: Commons.Color.popups.text
+  readonly property color base: Commons.Color.popups.background
+  readonly property color muted: blend(base, ink, 0.7)
+  readonly property color surface: blend(base, ink, 0.055)
+  readonly property color stroke: blend(base, ink, 0.13)
+  readonly property color highlighted: blend(base, accent, 0.27)
+  readonly property color warning: Commons.Color.urgent
+  readonly property string family: "sans-serif"
+  readonly property string iconFamily: Commons.Style.font.family
+  readonly property var listeningModes: [
+    {title: "off", action: "off", value: 0},
+    {title: "anc", hint: "ancHint", action: "anc", value: 1},
+    {title: "awareness", hint: "awarenessHint", action: "awareness", value: 2}
+  ]
+  readonly property var spatialModes: [
+    {title: "off", hint: "spatialOffHint", action: "spatial:0", value: 0},
+    {title: "fixed", hint: "fixedHint", action: "spatial:2", value: 2},
+    {title: "headTracked", hint: "headTrackedHint", action: "spatial:1", value: 1}
+  ]
+  readonly property var automation: [
+    {title: "media", hint: "mediaHint"}, {title: "reconnect", hint: "reconnectHint"}
+  ]
+
+  function dp(amount) { return Commons.Style.space(amount) }
+
+  function blend(background, foreground, amount) {
+    return Qt.rgba(background.r * (1 - amount) + foreground.r * amount,
+      background.g * (1 - amount) + foreground.g * amount,
+      background.b * (1 - amount) + foreground.b * amount, 1)
+  }
+
+  function statusLabel() {
+    if (!controller.earbuds) return strings.t("unpaired")
+    switch (controller.earbuds.state) {
+    case BluetoothDeviceState.Connecting: return strings.t("connecting")
+    case BluetoothDeviceState.Disconnecting: return strings.t("disconnecting")
+    default:
+      return strings.t(controller.connected ? "connected" : controller.nearby ? "nearby" : "disconnected")
+    }
+  }
+
+  function showSettings(value) {
+    settingsOpen = value
+    viewport.contentY = 0
+    if (value) backButton.forceActiveFocus()
+    else settingsButton.forceActiveFocus()
+  }
+
+  onOpenChanged: {
+    if (open) {
+      settingsOpen = false
+      viewport.contentY = 0
+    }
+  }
+
+  Flickable {
+    id: viewport
+    anchors.fill: parent
+    clip: true
+    boundsBehavior: Flickable.StopAtBounds
+    contentWidth: width
+    contentHeight: body.implicitHeight
+    interactive: contentHeight > height
+    Keys.onEscapePressed: panel.settingsOpen ? panel.showSettings(false) : panel.close()
+
+    Controls.ScrollBar.vertical: Controls.ScrollBar {
+      policy: viewport.contentHeight > viewport.height ? Controls.ScrollBar.AsNeeded : Controls.ScrollBar.AlwaysOff
+    }
+
+    ColumnLayout {
+      id: body
+      width: viewport.width
+      spacing: panel.dp(14)
+
+      Rectangle {
+        id: hero
+        visible: !panel.settingsOpen
+        Layout.fillWidth: true
+        implicitHeight: Math.max(panel.dp(78), heroContent.implicitHeight + panel.dp(24))
+        radius: panel.dp(14)
+        clip: true
+        gradient: Gradient {
+          orientation: Gradient.Horizontal
+          GradientStop { position: 0; color: panel.blend(panel.base, panel.accent, 0.23) }
+          GradientStop { position: 1; color: panel.blend(panel.base, panel.accent, 0.08) }
+        }
+
+        Row {
+          anchors.right: parent.right
+          anchors.rightMargin: panel.dp(15)
+          anchors.verticalCenter: parent.verticalCenter
+          height: panel.dp(58)
+          spacing: panel.dp(4)
+          opacity: 0.46
+          Repeater {
+            model: [8, 15, 25, 17, 35, 51, 36, 48, 26, 33, 18, 10]
+            Rectangle {
+              required property int modelData
+              anchors.verticalCenter: parent.verticalCenter
+              width: panel.dp(2)
+              height: panel.dp(modelData)
+              radius: width / 2
+              color: panel.blend(panel.base, panel.accent, 0.75)
+            }
+          }
+        }
+
+        RowLayout {
+          id: heroContent
+          anchors.fill: parent
+          anchors.margins: panel.dp(12)
+          spacing: panel.dp(12)
+
+          Rectangle {
+            Layout.preferredWidth: panel.dp(52)
+            Layout.preferredHeight: panel.dp(52)
+            radius: panel.dp(13)
+            color: panel.blend(panel.base, panel.accent, 0.23)
+            border.color: panel.blend(panel.base, panel.accent, 0.44)
+            Text {
+              anchors.centerIn: parent
+              text: "\u{F184F}"
+              textFormat: Text.PlainText
+              color: panel.accent
+              font.family: panel.iconFamily
+              font.pixelSize: Commons.Style.font.displayLarge
+            }
+          }
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: panel.dp(4)
+            Copy {
+              Layout.fillWidth: true
+              text: panel.controller.earbuds
+                ? (panel.controller.earbuds.deviceName || panel.controller.earbuds.name)
+                : panel.strings.t("title")
+              font.pixelSize: Commons.Style.font.heading
+              font.weight: Font.Bold
+              elide: Text.ElideRight
+            }
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: panel.dp(6)
+              Rectangle {
+                Layout.preferredWidth: panel.dp(6)
+                Layout.preferredHeight: panel.dp(6)
+                radius: width / 2
+                color: panel.controller.connected || panel.controller.nearby ? panel.accent : panel.muted
+              }
+              Copy {
+                Layout.fillWidth: true
+                text: panel.statusLabel()
+                color: panel.muted
+                wrapMode: Text.WordWrap
+              }
+            }
+            Copy {
+              visible: panel.controller.microphoneActive
+              Layout.fillWidth: true
+              text: panel.strings.t("micInUse")
+              color: panel.warning
+              font.weight: Font.DemiBold
+              wrapMode: Text.WordWrap
+            }
+          }
+        }
+      }
+
+      ColumnLayout {
+        visible: !panel.settingsOpen
+        Layout.fillWidth: true
+        spacing: panel.dp(6)
+
+        RowLayout {
+          visible: panel.controller.batteryParts.length > 0
+          Layout.fillWidth: true
+          spacing: panel.dp(7)
+          Repeater {
+            model: panel.controller.batteryParts
+            BatteryTile {
+              required property string modelData
+              Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              label: panel.strings.t(modelData)
+              reading: panel.controller.displayedBatteries[modelData] || null
+            }
+          }
+        }
+
+        BatteryTile {
+          visible: panel.controller.connected && panel.controller.battery >= 0 && panel.controller.batteryParts.length === 0
+          Layout.fillWidth: true
+          label: panel.strings.t("batteryTitle")
+          reading: ({percent: panel.controller.battery, charging: false})
+        }
+
+        Copy {
+          visible: !panel.controller.connected && !panel.controller.nearby && panel.controller.batteryParts.length > 0
+          Layout.fillWidth: true
+          text: panel.controller.controls
+            ? panel.strings.t("lastReading").arg(Qt.locale(Commons.I18n.formatLocale).toString(
+                new Date(panel.controller.controls.observedAt * 1000), Locale.ShortFormat))
+            : ""
+          color: panel.muted
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      Rectangle {
+        id: nowPlaying
+        readonly property var player: panel.controller.mediaPlayer
+        visible: !panel.settingsOpen && !!player
+        Layout.fillWidth: true
+        implicitHeight: playback.implicitHeight + panel.dp(18)
+        color: panel.surface
+        radius: panel.dp(10)
+
+        RowLayout {
+          id: playback
+          anchors.fill: parent
+          anchors.margins: panel.dp(9)
+          spacing: panel.dp(5)
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            spacing: panel.dp(2)
+            Copy {
+              text: panel.strings.t("nowPlaying")
+              color: panel.muted
+            }
+            Copy {
+              Layout.fillWidth: true
+              text: nowPlaying.player?.trackTitle || nowPlaying.player?.identity || panel.strings.t("mediaPlayer")
+              font.weight: Font.DemiBold
+              elide: Text.ElideRight
+            }
+            Copy {
+              visible: !!nowPlaying.player?.trackArtist
+              Layout.fillWidth: true
+              text: nowPlaying.player?.trackArtist || ""
+              color: panel.muted
+              elide: Text.ElideRight
+            }
+          }
+
+          PlaybackButton {
+            label: panel.strings.t("previousTrack")
+            glyph: "\u{F04AE}"
+            enabled: nowPlaying.player?.canGoPrevious === true
+            onClicked: nowPlaying.player?.previous()
+          }
+          PlaybackButton {
+            label: panel.strings.t(nowPlaying.player?.isPlaying ? "pause" : "play")
+            glyph: nowPlaying.player?.isPlaying ? "\u{F03E4}" : "\u{F040A}"
+            primary: true
+            enabled: nowPlaying.player?.canTogglePlaying === true
+            onClicked: nowPlaying.player?.togglePlaying()
+          }
+          PlaybackButton {
+            label: panel.strings.t("nextTrack")
+            glyph: "\u{F04AD}"
+            enabled: nowPlaying.player?.canGoNext === true
+            onClicked: nowPlaying.player?.next()
+          }
+        }
+      }
+
+      ColumnLayout {
+        visible: !panel.settingsOpen && panel.controller.supportsControls
+        Layout.fillWidth: true
+        spacing: panel.dp(7)
+
+        SectionTitle { text: panel.strings.t("noiseControl") }
+
+        Segments {
+          options: panel.listeningModes
+          chosen: panel.controller.controls ? panel.controller.controls.mode : -1
+          enabled: !!panel.controller.controls && !panel.controller.controlBusy
+          onPicked: action => panel.controller.refresh(action)
+        }
+
+        Copy {
+          visible: !panel.controller.controls || panel.controller.controls.mode !== 0
+          Layout.fillWidth: true
+          color: panel.muted
+          wrapMode: Text.WordWrap
+          text: {
+            if (!panel.controller.controls) return panel.strings.t("reading")
+            const hint = panel.listeningModes[panel.controller.controls.mode].hint
+            return hint ? panel.strings.t(hint) : ""
+          }
+        }
+
+        RowLayout {
+          visible: !!panel.controller.controls && panel.controller.controls.mode === 1
+          Layout.fillWidth: true
+          spacing: panel.dp(6)
+
+          Copy {
+            visible: parent.width >= panel.dp(340)
+            text: panel.strings.t("ancLevel")
+            color: panel.muted
+          }
+
+          Segments {
+            compact: true
+            options: ["cozy", "dynamic", "general", "ultra"]
+              .filter(key => panel.controller.controls && panel.controller.controls.levels[key] !== undefined)
+              .map(key => ({title: key, action: key, value: panel.controller.controls.levels[key]}))
+            chosen: panel.controller.controls ? panel.controller.controls.level : -1
+            enabled: !panel.controller.controlBusy
+            onPicked: action => panel.controller.refresh(action)
+          }
+        }
+      }
+
+      ColumnLayout {
+        visible: !panel.settingsOpen && panel.controller.supportsControls && panel.controller.hasSetting("spatial")
+        Layout.fillWidth: true
+        spacing: panel.dp(7)
+
+        SectionTitle { text: panel.strings.t("spatial") }
+
+        Segments {
+          options: panel.spatialModes
+          chosen: panel.controller.settingsState.spatial ?? -1
+          enabled: !panel.controller.controlBusy
+          onPicked: action => panel.controller.refresh(action)
+        }
+
+        Copy {
+          Layout.fillWidth: true
+          color: panel.muted
+          wrapMode: Text.WordWrap
+          text: panel.strings.t(panel.spatialModes.find(mode => mode.value === panel.controller.settingsState.spatial)?.hint || "spatialOffHint")
+        }
+      }
+
+      ColumnLayout {
+        visible: panel.settingsOpen
+        Layout.fillWidth: true
+        spacing: panel.dp(8)
+
+        Action {
+          id: backButton
+          Layout.fillWidth: true
+          text: panel.strings.t("backToListening")
+          iconText: Commons.I18n.rightToLeft ? "\u{F0054}" : "\u{F004D}"
+          onClicked: panel.showSettings(false)
+        }
+
+        SectionTitle { text: panel.strings.t("deviceSettings") }
+
+        Repeater {
+          model: [
+            {title: "headMotion", hint: "headMotionHint"},
+            {title: "wear", hint: "wearHint"},
+            {title: "singleAnc", hint: "singleAncHint"}
+          ]
+          Setting {
+            required property var modelData
+            visible: panel.controller.supportsControls && panel.controller.hasSetting(modelData.title)
+            enabled: !panel.controller.controlBusy
+            title: panel.strings.t(modelData.title)
+            detail: panel.strings.t(modelData.hint)
+            selected: panel.controller.settingsState[modelData.title] === 1
+            onClicked: panel.controller.refresh(modelData.title + (selected ? ":0" : ":1"))
+          }
+        }
+
+        Repeater {
+          model: panel.automation
+          Setting {
+            required property var modelData
+            visible: panel.controller.snapshot?.model === "freebuds7i"
+              && (modelData.title !== "media" || panel.controller.hasSetting("wear"))
+            enabled: modelData.title !== "media" || panel.controller.settingsState.wear === 1
+            title: panel.strings.t(modelData.title)
+            detail: panel.strings.t(!enabled ? "mediaDisabledHint" : modelData.hint)
+            selected: panel.controller.snapshot?.preferences[modelData.title] === true
+            onClicked: panel.controller.setPreference(modelData.title, !selected)
+          }
+        }
+
+        Action {
+          visible: !!panel.controller.earbuds
+          Layout.fillWidth: true
+          enabled: !panel.controller.busy
+          text: panel.strings.t(panel.controller.connected ? "disconnect" : "connect")
+          iconText: "\u{F00AF}"
+          onClicked: panel.controller.setConnection()
+        }
+      }
+
+      Copy {
+        visible: panel.controller.controlError !== ""
+        Layout.fillWidth: true
+        color: panel.warning
+        wrapMode: Text.WordWrap
+        text: panel.strings.t(panel.controller.controlError || "controlUnavailable")
+      }
+
+      Rectangle {
+        visible: !panel.settingsOpen
+        Layout.fillWidth: true
+        implicitHeight: Math.max(panel.dp(51), footer.implicitHeight + panel.dp(12))
+        color: panel.surface
+        radius: panel.dp(10)
+
+        RowLayout {
+          id: footer
+          anchors.fill: parent
+          anchors.margins: panel.dp(6)
+          spacing: panel.dp(5)
+
+          ColumnLayout {
+            visible: panel.controller.activeOutput
+            Layout.fillWidth: true
+            Layout.leftMargin: panel.dp(7)
+            spacing: panel.dp(2)
+            Copy { text: panel.strings.t("audioOutput"); color: panel.muted }
+            Copy {
+              Layout.fillWidth: true
+              text: panel.strings.t("activeOutput")
+              font.weight: Font.DemiBold
+              elide: Text.ElideRight
+            }
+          }
+
+          Action {
+            visible: !panel.controller.activeOutput
+            Layout.fillWidth: true
+            enabled: !panel.controller.busy && (!panel.controller.connected || !!panel.controller.audioSink)
+            text: panel.strings.t(!panel.controller.earbuds ? "settings"
+              : !panel.controller.connected ? "connect"
+              : panel.controller.audioSink ? "selectOutput" : "connected")
+            iconText: panel.controller.audioSink ? "\u{F02CB}" : "\u{F00AF}"
+            onClicked: {
+              if (!panel.controller.earbuds) panel.controller.openBluetoothSettings()
+              else if (!panel.controller.connected) panel.controller.setConnection()
+              else if (panel.controller.audioSink) panel.controller.useAudioOutput()
+            }
+          }
+
+          Action {
+            id: settingsButton
+            visible: !!panel.controller.earbuds
+            text: panel.strings.t("deviceSettings")
+            iconText: "\u{F0493}"
+            onClicked: panel.showSettings(true)
+          }
+        }
+      }
+    }
+  }
+
+  component Copy: Text {
+    textFormat: Text.PlainText
+    color: panel.ink
+    font.family: panel.family
+    font.pixelSize: Commons.Style.font.body
+  }
+
+  component SectionTitle: Copy {
+    Layout.fillWidth: true
+    font.weight: Font.Bold
+    font.pixelSize: Commons.Style.font.subtitle
+    wrapMode: Text.WordWrap
+  }
+
+  component BatteryTile: Rectangle {
+    id: tile
+    required property string label
+    required property var reading
+    readonly property real percentage: reading ? Math.max(0, Math.min(reading.percent, 100)) / 100 : 0
+    readonly property color levelColor: reading && !reading.charging && reading.percent <= 20 ? panel.warning : panel.accent
+    implicitHeight: stats.implicitHeight + panel.dp(18)
+    color: panel.surface
+    radius: panel.dp(10)
+
+    ColumnLayout {
+      id: stats
+      anchors.fill: parent
+      anchors.margins: panel.dp(9)
+      spacing: panel.dp(4)
+      Copy {
+        Layout.fillWidth: true
+        text: tile.label
+        elide: Text.ElideRight
+        color: panel.muted
+      }
+      Copy {
+        Layout.fillWidth: true
+        text: tile.reading ? panel.strings.t(tile.reading.charging ? "chargingPercent" : "percent")
+          .arg(Commons.I18n.formatNumber(tile.reading.percent)) : "—"
+        font.pixelSize: Commons.Style.font.heading
+        font.weight: Font.Bold
+        elide: Text.ElideRight
+      }
+      Rectangle {
+        Layout.fillWidth: true
+        Layout.preferredHeight: panel.dp(3)
+        radius: height / 2
+        color: panel.stroke
+        Rectangle {
+          anchors.left: parent.left
+          height: parent.height
+          width: parent.width * tile.percentage
+          radius: height / 2
+          color: tile.levelColor
+        }
+      }
+    }
+  }
+
+  component Action: Ui.Button {
+    fontFamily: panel.family
+    foreground: panel.ink
+    accent: panel.accent
+    focusable: true
+    leftAlign: true
+    horizontalPadding: panel.dp(7)
+    verticalPadding: panel.dp(7)
+  }
+
+  component PlaybackButton: Controls.Button {
+    id: transport
+    required property string label
+    required property string glyph
+    property bool primary: false
+    implicitWidth: panel.dp(primary ? 38 : 31)
+    implicitHeight: implicitWidth
+    hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
+    Accessible.name: label
+    Controls.ToolTip.visible: hovered
+    Controls.ToolTip.text: label
+    Controls.ToolTip.delay: 350
+    padding: 0
+    contentItem: Copy {
+      text: transport.glyph
+      color: transport.enabled ? panel.ink : panel.muted
+      opacity: transport.enabled ? 1 : 0.52
+      font.family: panel.iconFamily
+      font.pixelSize: Commons.Style.font.iconLarge
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
+    }
+    background: Rectangle {
+      radius: width / 2
+      color: !transport.enabled ? "transparent" : transport.primary ? panel.highlighted
+        : transport.hovered ? panel.blend(panel.base, panel.ink, 0.1) : "transparent"
+      border.color: transport.activeFocus ? panel.accent : "transparent"
+    }
+  }
+
+  component Segments: Rectangle {
+    id: group
+    required property var options
+    required property int chosen
+    property bool compact: false
+    signal picked(string action)
+    Layout.fillWidth: true
+    implicitHeight: optionsRow.implicitHeight + panel.dp(6)
+    color: panel.surface
+    radius: panel.dp(9)
+
+    RowLayout {
+      id: optionsRow
+      anchors.fill: parent
+      anchors.margins: panel.dp(3)
+      spacing: panel.dp(3)
+      Repeater {
+        model: group.options
+        Controls.Button {
+          id: option
+          required property var modelData
+          readonly property bool selected: modelData.value === group.chosen
+          Layout.fillWidth: true
+          Layout.preferredWidth: 1
+          Layout.minimumWidth: 0
+          implicitHeight: panel.dp(group.compact ? 29 : 36)
+          text: panel.strings.t(modelData.title)
+          hoverEnabled: true
+          focusPolicy: Qt.StrongFocus
+          Accessible.role: Accessible.RadioButton
+          Accessible.checked: selected
+          onClicked: group.picked(modelData.action)
+          background: Rectangle {
+            radius: panel.dp(7)
+            color: option.selected ? panel.highlighted : option.hovered ? panel.blend(panel.base, panel.ink, 0.1) : "transparent"
+            border.color: option.activeFocus ? panel.accent : option.selected ? panel.blend(panel.base, panel.accent, 0.52) : "transparent"
+          }
+          contentItem: Copy {
+            text: option.text
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            color: !option.enabled && !option.selected ? panel.muted : panel.ink
+            font.pixelSize: group.compact ? Commons.Style.font.bodySmall : Commons.Style.font.body
+            font.weight: option.selected ? Font.Bold : Font.Medium
+            elide: Text.ElideRight
+          }
+          leftPadding: panel.dp(2)
+          rightPadding: panel.dp(2)
+          topPadding: 0
+          bottomPadding: 0
+        }
+      }
+    }
+  }
+
+  component Setting: Controls.Button {
+    id: setting
+    required property string title
+    required property string detail
+    required property bool selected
+    Layout.fillWidth: true
+    text: title
+    padding: panel.dp(9)
+    hoverEnabled: true
+    Accessible.role: Accessible.CheckBox
+    Accessible.checked: selected
+    Accessible.description: detail
+    background: Rectangle {
+      color: setting.hovered && setting.enabled ? panel.blend(panel.base, panel.ink, 0.09) : panel.surface
+      radius: panel.dp(9)
+      border.color: setting.activeFocus ? panel.accent : "transparent"
+    }
+    contentItem: RowLayout {
+      spacing: panel.dp(8)
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: panel.dp(3)
+        Copy {
+          Layout.fillWidth: true
+          text: setting.title
+          font.weight: Font.DemiBold
+          wrapMode: Text.WordWrap
+        }
+        Copy {
+          Layout.fillWidth: true
+          text: setting.detail
+          color: panel.muted
+          wrapMode: Text.WordWrap
+        }
+      }
+      Ui.ToggleSwitch {
+        checked: setting.selected
+        interactive: false
+        rounded: true
+      }
+    }
+  }
+}
