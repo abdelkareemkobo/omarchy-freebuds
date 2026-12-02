@@ -13,6 +13,8 @@ import time
 
 # Huawei packet format: https://mmk.pw/en/posts/freebuds-4i-proto/
 BATTERY = bytes.fromhex("0108")
+EVENT_DRAIN_MAX_READS = 8
+EVENT_DRAIN_TIMEOUT = 0.05
 READ_MODE = bytes.fromhex("2b2a")
 WRITE_MODE = bytes.fromhex("2b04")
 MODES = {"off": (0, 0), "anc": (1, 255), "awareness": (2, 255)}
@@ -88,12 +90,20 @@ class ControlLink:
         self.buffer.extend(data)
 
     def drain(self):
-        while True:
+        """Process one bounded batch so the shared worker can run controls."""
+        deadline = time.monotonic() + EVENT_DRAIN_TIMEOUT
+        for reads in range(EVENT_DRAIN_MAX_READS + 1):
             for _ in self.packets():
                 pass
-            if not select([self.connection], [], [], 0)[0]:
-                break
-            self.receive(0.1)
+            if reads == EVENT_DRAIN_MAX_READS or not select([self.connection], [], [], 0)[0]:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                self.receive(remaining)
+            except TimeoutError:
+                return
 
     def request(self, command, fields, *, timeout=2):
         self.connection.settimeout(timeout)
