@@ -1,0 +1,6 @@
+Workspace {
+    members: [
+        "packages/freebuds_proto",
+        "packages/freebuds_host",
+    ],
+}

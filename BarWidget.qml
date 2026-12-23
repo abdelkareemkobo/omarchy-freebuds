@@ -1,7 +1,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Bluetooth
-import Quickshell.Io
 import Quickshell.Services.Mpris
 import Quickshell.Services.Pipewire
 import qs.Commons as Commons
@@ -15,38 +14,83 @@ Ui.BarWidget {
   implicitHeight: mark.implicitHeight
 
   property bool popupOpen: false
-  property var snapshots: ({})
-  property string controlError: ""
-  readonly property string clientPath: decodeURIComponent(Qt.resolvedUrl("freebudsctl.py").toString().replace(/^file:\/\//, ""))
+  property bool _regBar: false
+  property bool _regPanel: false
+
+  readonly property var snap: Service.snap
   readonly property var pairedEarbuds: {
     const devices = Bluetooth.devices ? Bluetooth.devices.values : []
     return devices.filter(device => device && (device.connected || device.paired || device.bonded)
       && /\bfree\s*(buds|clip|lace|arc)/i.test(device.deviceName || device.name || ""))
   }
   readonly property var earbuds: pairedEarbuds.find(device => device.connected) || pairedEarbuds[0] || null
-  readonly property bool connected: !!earbuds && earbuds.connected
-  readonly property string address: earbuds ? earbuds.address : ""
-  readonly property var snapshot: snapshots[address] || null
-  readonly property bool supportsControls: !!snapshot && connected
-  readonly property var controls: snapshot && snapshot.reading ? snapshot.reading : null
-  readonly property var settingsState: controls ? controls.settings : ({})
-  readonly property var nearbyBatteries: snapshot ? snapshot.nearby : ({})
-  readonly property bool nearby: !connected && Object.keys(nearbyBatteries).length > 0
-  readonly property var displayedBatteries: nearby ? nearbyBatteries : (controls ? controls.batteries : ({}))
-  readonly property bool controlBusy: controlRequest.running || !!(snapshot && snapshot.busy)
-  readonly property bool busy: !!earbuds && (earbuds.state === BluetoothDeviceState.Connecting
-    || earbuds.state === BluetoothDeviceState.Disconnecting)
-  readonly property int battery: connected && earbuds.batteryAvailable
+  readonly property bool connected: (!!earbuds && earbuds.connected) || !!(snap && snap.connected)
+  readonly property string address: earbuds ? earbuds.address : (snap && snap.address ? snap.address : "")
+  readonly property string deviceTitle: earbuds ? (earbuds.deviceName || earbuds.name) : (snap && snap.name ? snap.name : "")
+
+  readonly property bool hasReading: connected && !!(snap && snap.has_reading)
+  readonly property var reading: hasReading ? snap.reading : null
+  readonly property var settingsState: reading ? reading.settings : ({})
+  readonly property var audioInfo: (connected && snap && snap.audio) ? snap.audio : null
+  readonly property var prefs: (snap && snap.prefs) ? snap.prefs : ({})
+  readonly property string controlError: (snap && snap.status_error) ? snap.status_error : ""
+
+  readonly property bool nearby: !connected && !!(snap && snap.has_nearby)
+  readonly property var activeBatteries: {
+    const src = (hasReading && reading) ? reading.batteries : ((nearby && snap) ? snap.nearby : null)
+    if (!src) return ({})
+    var out = ({})
+    if (src.has_left) out.left = { percent: src.left_pct, charging: src.left_charging }
+    if (src.has_right) out.right = { percent: src.right_pct, charging: src.right_charging }
+    if (src.has_case) out.case = { percent: src.case_pct, charging: src.case_charging }
+    return out
+  }
+  readonly property var batteryParts: ["left", "right", "case"].filter(part => !!activeBatteries[part])
+
+  readonly property bool controlBusy: Service.busy
+  readonly property bool busy: Service.busy || (!!earbuds && (earbuds.state === BluetoothDeviceState.Connecting
+    || earbuds.state === BluetoothDeviceState.Disconnecting))
+
+  readonly property int battery: connected && earbuds && earbuds.batteryAvailable
     ? Math.round(earbuds.battery * 100) : -1
+
+  readonly property int lowestBattery: {
+    if (!connected) return -1
+    const reported = batteryParts.filter(part => !activeBatteries[part].charging)
+    if (reported.length > 0) return Math.min(...reported.map(part => activeBatteries[part].percent))
+    return batteryParts.length === 0 ? battery : -1
+  }
+
+  readonly property int earbudBattery: {
+    const buds = ["left", "right"].filter(part => !!activeBatteries[part])
+    if (buds.length > 0) return Math.min(...buds.map(part => activeBatteries[part].percent))
+    return connected ? battery : -1
+  }
+
   readonly property var audioSink: {
-    if (!connected || !Pipewire.nodes) return null
-    const address = earbuds.address.replace(/:/g, "_").toUpperCase()
+    if (!connected || !Pipewire.nodes || !address) return null
+    const addrNorm = address.replace(/:/g, "_").toUpperCase()
     return Pipewire.nodes.values.find(node => node && node.isSink && !node.isStream
-      && (node.name || "").toUpperCase().startsWith("BLUEZ_OUTPUT." + address + ".")) || null
+      && (node.name || "").toUpperCase().startsWith("BLUEZ_OUTPUT." + addrNorm + ".")) || null
   }
   readonly property bool activeOutput: !!audioSink && Pipewire.defaultAudioSink === audioSink
+  readonly property var outputProperties: audioSink?.properties || ({})
+  readonly property string outputProfile: (audioInfo && audioInfo.active_profile) || outputProperties["api.bluez5.profile"] || ""
+  readonly property string outputCodec: (audioInfo && audioInfo.active_codec) || (outputProperties["api.bluez5.codec"] || "").replace(/_/g, "-").toUpperCase()
+
+  readonly property var playbackStreams: playbackLinks.linkGroups
+    .map(link => link.source)
+    .filter(node => node && node.isStream && node.isSink && node.audio)
+  readonly property int playbackVolumePercent: {
+    let peak = 0
+    for (const stream of playbackStreams) {
+      peak = Math.max(peak, ...Array.from(stream.audio.volumes))
+    }
+    return Math.round(peak * 100)
+  }
+
   readonly property var audioSource: {
-    if (!connected || !Pipewire.nodes) return null
+    if (!connected || !Pipewire.nodes || !address) return null
     const expected = "BLUEZ_INPUT." + address.toUpperCase()
     return Pipewire.nodes.values.find(node => node && !node.isSink && !node.isStream
       && (node.name || "").toUpperCase() === expected) || null
@@ -54,6 +98,7 @@ Ui.BarWidget {
   readonly property var captureLinks: microphoneLinks.linkGroups.filter(link =>
     link.source === audioSource && link.target && link.target.isStream && !link.target.isSink)
   readonly property bool microphoneActive: captureLinks.some(link => link.state === PwLinkState.Active)
+
   readonly property var mediaPlayer: {
     const players = Mpris.players.values.filter(player => player && player.canControl
       && player.dbusName !== "org.mpris.MediaPlayer2.playerctld")
@@ -61,24 +106,41 @@ Ui.BarWidget {
       || players.find(player => player.trackTitle)
       || players[0] || null
   }
-  readonly property var batteryParts: ["left", "right", "case"]
-    .filter(part => displayedBatteries[part])
-  readonly property int lowestBattery: {
-    const reported = connected ? batteryParts.filter(part => !controls.batteries[part].charging) : []
-    if (reported.length > 0) return Math.min(...reported.map(part => controls.batteries[part].percent))
-    return connected && batteryParts.length === 0 ? battery : -1
-  }
-
-  readonly property int earbudBattery: {
-    if (!connected) return -1
-    const buds = ["left", "right"].filter(part => displayedBatteries[part])
-    return buds.length ? Math.min(...buds.map(part => displayedBatteries[part].percent)) : battery
-  }
 
   function close() { popupOpen = false }
 
+  function _syncBar() {
+    const on = root.bar !== null
+    if (on === _regBar) return
+    _regBar = on
+    Service.activeBars += on ? 1 : -1
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen === _regPanel) return
+    _regPanel = popupOpen
+    Service.openPanels += popupOpen ? 1 : -1
+  }
+
+  Component.onCompleted: _syncBar()
+  onBarChanged: _syncBar()
+  Component.onDestruction: {
+    if (_regPanel) { _regPanel = false; Service.openPanels -= 1 }
+    if (_regBar) { _regBar = false; Service.activeBars -= 1 }
+  }
+
   function useAudioOutput() {
     if (audioSink) Pipewire.preferredDefaultAudioSink = audioSink
+  }
+
+  function removePlaybackBoost() {
+    for (const stream of playbackStreams) {
+      const volumes = stream.audio.volumes
+      const peak = Math.max(...Array.from(volumes))
+      if (Math.round(peak * 100) > 100) {
+        stream.audio.volumes = Array.from(volumes, volume => volume / peak)
+      }
+    }
   }
 
   function openBluetoothSettings() {
@@ -86,79 +148,46 @@ Ui.BarWidget {
     Quickshell.execDetached(["omarchy-shell", "omarchy.bluetooth", "toggle"])
   }
 
-  function refresh(action) {
-    if (!supportsControls || controlBusy) return
-    controlError = ""
-    controlRequest.command = ["python3", "-B", clientPath, "set", address, action]
-    controlRequest.running = true
+  function sendAction(action) {
+    if (!connected || controlBusy) return
+    Service.setAction(action)
+  }
+
+  function setCodec(profile) {
+    if (!connected || controlBusy) return
+    Service.setCodec(profile)
   }
 
   function setConnection() {
-    if (!earbuds || busy) return
-    if (!connected) earbuds.connect()
-    else if (snapshot) Quickshell.execDetached(["python3", "-B", clientPath, "disconnect", address])
-    else earbuds.disconnect()
+    if (busy) return
+    if (!connected) {
+      if (earbuds) earbuds.connect()
+      else Service.connectBuds()
+    } else {
+      Service.disconnectBuds()
+    }
   }
 
   function hasSetting(name) {
-    return settingsState[name] !== undefined && settingsState[name] !== null
+    return settingsState[name] !== undefined && settingsState[name] !== null && settingsState[name] >= 0
   }
 
   function setPreference(name, enabled) {
-    Quickshell.execDetached(["python3", "-B", clientPath, "preference", name, enabled ? "on" : "off"])
+    Service.setPref(name, enabled)
   }
 
   PwNodeLinkTracker {
     id: microphoneLinks
     node: root.audioSource
   }
-
   PwObjectTracker { objects: root.captureLinks }
 
-  onAddressChanged: controlError = ""
-  onPopupOpenChanged: if (popupOpen) controlError = ""
-
-  Process {
-    id: statusWatch
-    command: ["python3", "-B", root.clientPath, "watch", "--include-busy"]
-    running: root.bar !== null
-    stdout: SplitParser {
-      onRead: line => {
-        try {
-          root.snapshots = JSON.parse(line)
-        } catch (error) {
-          root.snapshots = ({})
-        }
-      }
-    }
-    onExited: {
-      root.snapshots = ({})
-      if (root.bar) reconnectWatch.restart()
-    }
+  PwNodeLinkTracker {
+    id: playbackLinks
+    node: root.popupOpen ? root.audioSink : null
   }
-
-  Timer {
-    id: reconnectWatch
-    interval: 3000
-    onTriggered: if (root.bar) statusWatch.running = true
-  }
-
-  Process {
-    id: controlRequest
-    stdout: StdioCollector { id: reply; waitForEnd: true }
-    onExited: exitCode => {
-      if (command[4] !== root.address) return
-      if (exitCode !== 0) {
-        root.controlError = "controlUnavailable"
-        return
-      }
-      try {
-        if (!JSON.parse(reply.text).confirmed) root.controlError = "modeUnconfirmed"
-      } catch (error) {
-        root.controlError = "controlUnavailable"
-      }
-    }
-  }
+  PwObjectTracker { objects: root.popupOpen && root.audioSink ? [root.audioSink] : [] }
+  PwObjectTracker { objects: root.playbackStreams }
 
   Commons.Translations { id: labels; directory: Qt.resolvedUrl("i18n") }
 
@@ -172,11 +201,14 @@ Ui.BarWidget {
     centerFigures: false
     labelVisible: !showBadge
     fixedWidth: showBadge ? badge.implicitWidth + Commons.Style.space(12) : -1
-    tooltipText: root.microphoneActive ? labels.t("micInUse") : root.earbudBattery >= 0
-      ? labels.t("earbudBattery").arg(Commons.I18n.formatNumber(root.earbudBattery))
-      : labels.t("title")
+    tooltipText: root.microphoneActive ? labels.t("micInUse")
+      : root.earbudBattery >= 0
+        ? (root.outputCodec ? (root.deviceTitle + " · " + root.outputCodec + "\n") : "") + labels.t("earbudBattery").arg(Commons.I18n.formatNumber(root.earbudBattery))
+        : labels.t("title")
     dimmed: !root.connected && !root.nearby
-    active: (root.vertical && root.microphoneActive) || (root.lowestBattery >= 0 && root.lowestBattery <= 20)
+    active: (root.vertical && root.microphoneActive)
+      || (root.lowestBattery >= 0 && root.lowestBattery <= 20)
+      || !!(root.connected && root.audioInfo && root.audioInfo.is_hfp)
 
     Row {
       id: badge
@@ -217,6 +249,7 @@ Ui.BarWidget {
 
     onPressed: mouseButton => {
       if (mouseButton === Qt.LeftButton) root.popupOpen = !root.popupOpen
+      else if (mouseButton === Qt.MiddleButton) Service.poll()
     }
   }
 

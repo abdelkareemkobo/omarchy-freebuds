@@ -1,0 +1,555 @@
+namespace freebuds_proto;
+
+// Pure-Blood Huawei FreeBuds RFCOMM SPP protocol + FDEE BLE beacon + PipeWire codec parser.
+// `caps: []` — compiler-proven zero FFI, zero FS, zero Net, zero Process.
+
+pub const FRAME_MAGIC: u8 = 0x5Au8
+pub const MAX_PAYLOAD_LEN: u64 = 1024u64
+
+// --- Huawei SPP Command IDs ---
+pub const CMD_INFO: u16 = 0x0107u16
+pub const CMD_BATTERY: u16 = 0x0108u16
+pub const CMD_WRITE_MODE: u16 = 0x2B04u16
+pub const CMD_WEAR_WRITE: u16 = 0x2B10u16
+pub const CMD_WEAR_READ: u16 = 0x2B11u16
+pub const CMD_IN_EAR_EVENT: u16 = 0x2B25u16
+pub const CMD_READ_MODE: u16 = 0x2B2Au16
+pub const CMD_DUAL_WRITE: u16 = 0x2B2Eu16
+pub const CMD_DUAL_READ: u16 = 0x2B2Fu16
+pub const CMD_EQ_WRITE: u16 = 0x2B49u16
+pub const CMD_EQ_READ: u16 = 0x2B4Au16
+pub const CMD_LOW_LATENCY: u16 = 0x2B6Cu16
+pub const CMD_QUALITY_WRITE: u16 = 0x2BA2u16
+pub const CMD_QUALITY_READ: u16 = 0x2BA3u16
+pub const CMD_FEATURE: u16 = 0x2BB4u16
+
+// --- Typed Domain Enums & JSON Snapshots ---
+
+@derive(std.Eq, std.Show)
+pub struct TlvField {
+    pub key: u8,
+    pub value: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedFrame {
+    pub cmd: u16,
+    pub payload: Vec<u8>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameExtract {
+    NeedMore,
+    Ready { consumed: u64 },
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct BatteryPart {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct BatteriesSnapshot {
+    pub has_left: bool,
+    pub left_pct: u8,
+    pub left_charging: bool,
+    pub has_right: bool,
+    pub right_pct: u8,
+    pub right_charging: bool,
+    pub has_case: bool,
+    pub case_pct: u8,
+    pub case_charging: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettingsSnapshot {
+    pub spatial: i32,         // -1=unknown, 0=off, 1=headTracked, 2=fixed
+    pub head_motion: i32,     // -1=unknown, 0=off, 1=on
+    pub wear: i32,            // -1=unknown, 0=off, 1=on
+    pub single_anc: i32,      // -1=unknown, 0=off, 1=on
+    pub sound_quality: i32,   // -1=unknown, 0=connectivity, 1=quality (LDAC!)
+    pub low_latency: i32,     // -1=unknown, 0=off, 1=on
+    pub dual_connect: i32,    // -1=unknown, 0=off, 1=on
+    pub eq_preset: i32,       // -1=unknown, 1=default, 2=hardbass, 3=treble, 9=voices
+    pub eq_name: str,
+    pub eq_bands: Vec<i32>,   // 10 bands in tenths of dB (-60..+60)
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReadingSnapshot {
+    pub mode: u8,             // 0=off, 1=anc, 2=awareness
+    pub level: u8,            // 7i ANC: 0=cozy, 1=dynamic, 2=general, 3=ultra; Awareness: 1=voiceBoost
+    pub batteries: BatteriesSnapshot,
+    pub settings: SettingsSnapshot,
+    pub fw_ver: str,
+    pub confirmed: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CodecOption {
+    pub profile: str,
+    pub label: str,
+    pub is_a2dp: bool,
+    pub is_hifi: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AudioCardInfo {
+    pub card_name: str,
+    pub active_profile: str,
+    pub active_codec: str,
+    pub is_hfp: bool,
+    pub has_ldac: bool,
+    pub has_sbc_xq: bool,
+    pub best_hifi_profile: str,
+    pub codecs: Vec<CodecOption>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrefsSnapshot {
+    pub reconnect: bool,
+    pub media: bool,
+    pub hifi_lock: bool,
+    pub preferred_codec: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeviceSnapshot {
+    pub address: str,
+    pub name: str,
+    pub model: str,
+    pub connected: bool,
+    pub busy: bool,
+    pub has_reading: bool,
+    pub reading: ReadingSnapshot,
+    pub has_nearby: bool,
+    pub nearby: BatteriesSnapshot,
+    pub nearby_lid: str,
+    pub audio: AudioCardInfo,
+    pub prefs: PrefsSnapshot,
+    pub status_error: str,
+    pub sample_us: u64,
+}
+
+pub fn empty_batteries() -> BatteriesSnapshot {
+    BatteriesSnapshot {
+        has_left: false, left_pct: 0u8, left_charging: false,
+        has_right: false, right_pct: 0u8, right_charging: false,
+        has_case: false, case_pct: 0u8, case_charging: false,
+    }
+}
+
+pub fn empty_settings() -> SettingsSnapshot {
+    SettingsSnapshot {
+        spatial: -1i32,
+        head_motion: -1i32,
+        wear: -1i32,
+        single_anc: -1i32,
+        sound_quality: -1i32,
+        low_latency: -1i32,
+        dual_connect: -1i32,
+        eq_preset: -1i32,
+        eq_name: "",
+        eq_bands: [],
+    }
+}
+
+pub fn empty_reading() -> ReadingSnapshot {
+    ReadingSnapshot {
+        mode: 0u8,
+        level: 0u8,
+        batteries: empty_batteries(),
+        settings: empty_settings(),
+        fw_ver: "",
+        confirmed: false,
+    }
+}
+
+pub fn empty_audio() -> AudioCardInfo {
+    AudioCardInfo {
+        card_name: "",
+        active_profile: "",
+        active_codec: "",
+        is_hfp: false,
+        has_ldac: false,
+        has_sbc_xq: false,
+        best_hifi_profile: "",
+        codecs: [],
+    }
+}
+
+// --- CRC-16/XMODEM (Huawei SPP CRC-HQX, init = 0, poly = 0x1021) ---
+
+@overflow(wrap)
+pub fn crc16_hqx(data: [u8]) -> u16 {
+    let crc: u16 = 0u16
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ (data[i].to_u16() << 8u16)
+        let b: u8 = 0u8
+        while b < 8u8 {
+            if (crc & 0x8000u16) != 0u16 {
+                crc = (crc << 1u16) ^ 0x1021u16
+            } else {
+                crc = crc << 1u16
+            }
+            b += 1u8
+        }
+        i += 1u64
+    }
+    crc
+}
+
+// --- Huawei 0x5A Frame Encoder & Zero-Panic Streaming Extractor ---
+
+pub fn encode_frame(cmd: u16, fields: [u8]) -> Vec<u8> {
+    let payload_len: u64 = 3u64 + fields.len()
+    let out = std.bytes.Bytes.with_capacity(payload_len + 5u64)
+    out.push_byte(FRAME_MAGIC)
+    out.push_u16_be(payload_len.to_u16())
+    out.push_byte(0u8)
+    out.push_u16_be(cmd)
+    out.push_bytes(fields)
+    let crc = crc16_hqx(out.view_of())
+    out.push_u16_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_tlv_query(cmd: u16, keys: [u8]) -> Vec<u8> {
+    let fields = std.bytes.Bytes.with_capacity(keys.len() * 2u64)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        fields.push_byte(keys[i])
+        fields.push_byte(0u8)
+        i += 1u64
+    }
+    encode_frame(cmd, fields.view_of())
+}
+
+pub fn encode_tlv_u8(cmd: u16, key: u8, val: u8) -> Vec<u8> {
+    let f: Vec<u8> = [key, 1u8, val]
+    encode_frame(cmd, f)
+}
+
+// Known verified FreeBuds 7i command frame builders:
+
+pub fn pkt_read_battery() -> Vec<u8> { encode_tlv_query(CMD_BATTERY, [1u8, 2u8, 3u8]) }
+pub fn pkt_read_mode() -> Vec<u8> { encode_tlv_query(CMD_READ_MODE, [1u8]) }
+pub fn pkt_read_wear() -> Vec<u8> { encode_tlv_query(CMD_WEAR_READ, [1u8]) }
+pub fn pkt_write_wear(on: bool) -> Vec<u8> { encode_tlv_u8(CMD_WEAR_WRITE, 1u8, if on { 1u8 } else { 0u8 }) }
+pub fn pkt_read_spatial() -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x18u8, 2u8, 0u8, 3u8, 0u8]) }
+pub fn pkt_write_spatial(mode: u8) -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x18u8, 2u8, 1u8, mode]) }
+pub fn pkt_read_head_motion() -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x0Bu8]) }
+pub fn pkt_write_head_motion(on: bool) -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x0Bu8, 2u8, 1u8, if on { 1u8 } else { 0u8 }]) }
+pub fn pkt_read_single_anc() -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x05u8, 2u8, 0u8]) }
+pub fn pkt_write_single_anc(on: bool) -> Vec<u8> { encode_frame(CMD_FEATURE, [1u8, 1u8, 0x05u8, 2u8, 1u8, if on { 1u8 } else { 0u8 }]) }
+
+// Audio quality & EQ & Low-Latency & Dual-Connect commands (verified from HuaweiPods + OpenFreebuds):
+pub fn pkt_read_sound_quality() -> Vec<u8> { encode_frame(CMD_QUALITY_READ, [1u8, 1u8]) }
+pub fn pkt_read_sound_quality_alt() -> Vec<u8> { encode_tlv_query(CMD_QUALITY_READ, [1u8]) }
+pub fn pkt_write_sound_quality(high_quality: bool) -> Vec<u8> { encode_tlv_u8(CMD_QUALITY_WRITE, 1u8, if high_quality { 1u8 } else { 0u8 }) }
+pub fn pkt_read_low_latency() -> Vec<u8> { encode_tlv_query(CMD_LOW_LATENCY, [2u8]) }
+pub fn pkt_write_low_latency(on: bool) -> Vec<u8> { encode_tlv_u8(CMD_LOW_LATENCY, 1u8, if on { 1u8 } else { 0u8 }) }
+pub fn pkt_read_eq() -> Vec<u8> { encode_tlv_query(CMD_EQ_READ, [2u8]) }
+pub fn pkt_write_eq_preset(preset_id: u8) -> Vec<u8> { encode_tlv_u8(CMD_EQ_WRITE, 1u8, preset_id) }
+pub fn pkt_read_dual_connect() -> Vec<u8> { encode_tlv_query(CMD_DUAL_READ, [1u8]) }
+pub fn pkt_write_dual_connect(on: bool) -> Vec<u8> { encode_tlv_u8(CMD_DUAL_WRITE, 1u8, if on { 1u8 } else { 0u8 }) }
+pub fn pkt_read_info() -> Vec<u8> { encode_tlv_query(CMD_INFO, [3u8, 7u8, 15u8]) }
+pub fn pkt_write_anc_mode(mode: u8, level: u8) -> Vec<u8> { encode_frame(CMD_WRITE_MODE, [1u8, 2u8, mode, level]) }
+
+// Scans `buf` from offset 0, skipping garbage/bad-CRC bytes until a valid 0x5A frame is found.
+// Returns `(discard_before_next_or_consumed, Option<ParsedFrame>)`.
+pub fn extract_next_frame(buf: [u8]) -> (u64, Option<ParsedFrame>) {
+    let n = buf.len()
+    let pos: u64 = 0u64
+    while pos + 3u64 <= n {
+        if buf[pos] != FRAME_MAGIC {
+            pos += 1u64
+            continue
+        }
+        let sz: u64 = (buf[pos + 1u64].to_u64() << 8u64) | buf[pos + 2u64].to_u64()
+        if sz < 3u64 || sz > MAX_PAYLOAD_LEN {
+            pos += 1u64
+            continue
+        }
+        let total = sz + 5u64
+        if pos + total > n {
+            // Valid header, wait for remaining bytes (drop any leading garbage before `pos`)
+            return (pos, .None)
+        }
+        let crc_calc = crc16_hqx(buf[pos..pos + total - 2u64])
+        let crc_wire: u16 = (buf[pos + total - 2u64].to_u16() << 8u16) | buf[pos + total - 1u64].to_u16()
+        if crc_calc != crc_wire {
+            pos += 1u64
+            continue
+        }
+        let consumed = pos + total
+        if buf[pos + 3u64] != 0u8 {
+            pos = consumed
+            continue
+        }
+        let cmd: u16 = (buf[pos + 4u64].to_u16() << 8u16) | buf[pos + 5u64].to_u16()
+        let p_start = pos + 6u64
+        let p_end = pos + total - 2u64
+        let payload: Vec<u8> = Vec.with_capacity(p_end - p_start)
+        let pi: u64 = p_start
+        while pi < p_end {
+            payload.push(buf[pi])
+            pi += 1u64
+        }
+        return (consumed, .Some(ParsedFrame { cmd: cmd, payload: payload }))
+    }
+    (pos, .None)
+}
+
+// --- TLV Decoder ---
+
+pub fn decode_tlvs(payload: [u8]) -> Option<Vec<TlvField>> {
+    let out: Vec<TlvField> = []
+    let pos: u64 = 0u64
+    let n = payload.len()
+    while pos < n {
+        if pos + 2u64 > n { return .None }
+        let k = payload[pos]
+        let sz = payload[pos + 1u64].to_u64()
+        if pos + 2u64 + sz > n { return .None }
+        let v: Vec<u8> = Vec.with_capacity(sz)
+        let i: u64 = 0u64
+        while i < sz {
+            v.push(payload[pos + 2u64 + i])
+            i += 1u64
+        }
+        out.push(TlvField { key: k, value: v })
+        pos += 2u64 + sz
+    }
+    .Some(out)
+}
+
+pub fn find_tlv(fields: [TlvField], key: u8) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].key == key {
+            return .Some(fields[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Response Decoders ---
+
+pub fn parse_battery_response(fields: [TlvField]) -> BatteriesSnapshot {
+    let b = empty_batteries()
+    let levels = find_tlv(fields, 2u8) ?? []
+    let chg = find_tlv(fields, 3u8) ?? []
+    if levels.len() > 0u64 && levels[0] <= 100u8 {
+        b.has_left = true
+        b.left_pct = levels[0]
+        b.left_charging = chg.len() > 0u64 && chg[0] != 0u8
+    }
+    if levels.len() > 1u64 && levels[1] <= 100u8 {
+        b.has_right = true
+        b.right_pct = levels[1]
+        b.right_charging = chg.len() > 1u64 && chg[1] != 0u8
+    }
+    if levels.len() > 2u64 && levels[2] <= 100u8 {
+        b.has_case = true
+        b.case_pct = levels[2]
+        b.case_charging = chg.len() > 2u64 && chg[2] != 0u8
+    }
+    b
+}
+
+pub fn parse_mode_response(fields: [TlvField]) -> Option<(u8, u8)> {
+    let v = find_tlv(fields, 1u8) ?? []
+    if v.len() != 2u64 || v[1] > 2u8 { return .None }
+    .Some((v[1], v[0])) // (mode, level)
+}
+
+pub fn eq_preset_name(id: i32) -> str {
+    if id == 1i32 { "Default" }
+    else if id == 2i32 { "Bass Boost" }
+    else if id == 3i32 { "Treble Boost" }
+    else if id == 9i32 { "Voices" }
+    else if id >= 100i32 || id < 0i32 { "Custom" }
+    else { "Preset $id" }
+}
+
+pub fn parse_eq_response(fields: [TlvField], mut settings: SettingsSnapshot) {
+    if find_tlv(fields, 2u8) is .Some(sel) {
+        if sel.len() == 1u64 {
+            settings.eq_preset = sel[0].to_i32()
+            settings.eq_name = eq_preset_name(settings.eq_preset)
+        }
+    }
+    if find_tlv(fields, 6u8) is .Some(curve) {
+        if curve.len() > 0u64 && curve.len() <= 10u64 {
+            settings.eq_bands.clear()
+            let i: u64 = 0u64
+            while i < curve.len() {
+                let u = curve[i]
+                let signed = if u >= 128u8 { u.to_i32() - 256i32 } else { u.to_i32() }
+                settings.eq_bands.push(signed)
+                i += 1u64
+            }
+        }
+    }
+}
+
+// --- Compact FDEE BLE Proximity Beacon Decoder ---
+
+priv fn popcount_u16(x: u16) -> u64 {
+    let c: u64 = 0u64
+    let v = x
+    while v != 0u16 {
+        if (v & 1u16) != 0u16 { c += 1u64 }
+        v = v >> 1u16
+    }
+    c
+}
+
+pub fn decode_fdee_beacon(data: [u8]) -> Option<(BatteriesSnapshot, str)> {
+    if data.len() < 13u64 { return .None }
+    if data[0] != 1u8 || data[1] != 2u8 { return .None }
+    if data[5] != 0u8 || data[6] != 0u8 || data[7] != 1u8 || data[8] != 0x63u8 { return .None }
+    let flags: u16 = (data[2].to_u16() << 8u16) | data[3].to_u16()
+    if (flags & 0x001Fu16) != 0x001Fu16 || data[10] != 3u8 || data[12] != 0xABu8 { return .None }
+    if (flags & 0xFC00u16) != 0u16 { return .None }
+    let expected_len = 13u64 + popcount_u16(flags >> 5u16)
+    if data.len() != expected_len { return .None }
+
+    let b = empty_batteries()
+    let off: u64 = 13u64
+    if (flags & 0x0020u16) != 0u16 {
+        let v = data[off]; off += 1u64
+        let pct = v & 0x7Fu8
+        if v != 0u8 && pct <= 100u8 {
+            b.has_case = true; b.case_pct = pct; b.case_charging = (v & 0x80u8) != 0u8
+        }
+    }
+    if (flags & 0x0040u16) != 0u16 {
+        let v = data[off]; off += 1u64
+        let pct = v & 0x7Fu8
+        if v != 0u8 && pct <= 100u8 {
+            b.has_left = true; b.left_pct = pct; b.left_charging = (v & 0x80u8) != 0u8
+        }
+    }
+    if (flags & 0x0080u16) != 0u16 {
+        let v = data[off]; off += 1u64
+        let pct = v & 0x7Fu8
+        if v != 0u8 && pct <= 100u8 {
+            b.has_right = true; b.right_pct = pct; b.right_charging = (v & 0x80u8) != 0u8
+        }
+    }
+    let lid = if (flags & 0x0300u16) != 0u16 {
+        if (flags & 0x0020u16) != 0u16 { "open" } else { "budsOut" }
+    } else {
+        ""
+    }
+    .Some((b, lid))
+}
+
+// --- Pure PipeWire `pactl list cards` Parser & Hi-Fi Codec Selector ---
+
+priv fn trim_ws(s: str) -> str {
+    let raw: [u8] = s
+    let a: u64 = 0u64
+    let b = raw.len()
+    while a < b && (raw[a] == 32u8 || raw[a] == 9u8 || raw[a] == 10u8 || raw[a] == 13u8) { a += 1u64 }
+    while b > a && (raw[b - 1u64] == 32u8 || raw[b - 1u64] == 9u8 || raw[b - 1u64] == 10u8 || raw[b - 1u64] == 13u8) { b -= 1u64 }
+    s[a..b].clone()
+}
+
+pub fn codec_label_for_profile(profile: str, desc: str) -> str {
+    if profile == "a2dp-sink-ldac" || desc.contains("codec LDAC") { "LDAC" }
+    else if profile == "a2dp-sink-sbc_xq" || desc.contains("SBC-XQ") { "SBC-XQ" }
+    else if profile == "a2dp-sink-aac" || desc.contains("codec AAC") { "AAC" }
+    else if profile == "a2dp-sink-sbc" || desc.contains("codec SBC)") { "SBC" }
+    else if profile.starts_with("a2dp-sink") { "A2DP" }
+    else if desc.contains("LC3-SWB") || profile.contains("lc3") { "HFP LC3-SWB" }
+    else if desc.contains("MSBC") || profile == "headset-head-unit" { "HFP mSBC" }
+    else if desc.contains("CVSD") || profile.contains("cvsd") { "HFP CVSD" }
+    else { profile.clone() }
+}
+
+pub fn parse_pipewire_card(pactl_text: str, address: str) -> AudioCardInfo {
+    let info = empty_audio()
+    let norm = address.replace(":", "_")
+    let target_card = "bluez_card.$norm"
+    let lines = pactl_text.lines()
+    let in_card = false
+    let in_profiles = false
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        let t = trim_ws(ln)
+        if t.starts_with("Name:") {
+            let cname = trim_ws(t[5u64..t.len()].clone())
+            if cname == target_card {
+                in_card = true
+                in_profiles = false
+                info.card_name = cname
+            } else if in_card {
+                break
+            }
+        } else if in_card {
+            if t == "Profiles:" {
+                in_profiles = true
+            } else if t.starts_with("Active Profile:") {
+                in_profiles = false
+                info.active_profile = trim_ws(t[15u64..t.len()].clone())
+            } else if t.starts_with("Ports:") || t.starts_with("Properties:") {
+                in_profiles = false
+            } else if in_profiles {
+                let cpos: Option<u64> = try { .Some(t.find(":")?) } catch { NotFound { .. } => .None }
+                if cpos is .Some(cp) {
+                    let pname = trim_ws(t[0u64..cp].clone())
+                    let pdesc = trim_ws(t[cp + 1u64..t.len()].clone())
+                    if pname != "off" && pdesc.contains("available: yes") {
+                        let is_a2dp = pname.starts_with("a2dp-sink")
+                        let lbl = codec_label_for_profile(pname, pdesc)
+                        let is_hifi = lbl == "LDAC" || lbl == "SBC-XQ" || lbl == "AAC"
+                        if lbl == "LDAC" { info.has_ldac = true }
+                        if lbl == "SBC-XQ" { info.has_sbc_xq = true }
+                        info.codecs.push(CodecOption {
+                            profile: pname,
+                            label: lbl,
+                            is_a2dp: is_a2dp,
+                            is_hifi: is_hifi,
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Resolve active codec label & best Hi-Fi profile (LDAC > SBC-XQ > AAC > SBC)
+    let best_rank: u8 = 0u8
+    let ci: u64 = 0u64
+    while ci < info.codecs.len() {
+        let c = info.codecs[ci]
+        if c.profile == info.active_profile {
+            info.active_codec = c.label.clone()
+            info.is_hfp = !c.is_a2dp
+        }
+        if c.is_a2dp {
+            let rank: u8 = if c.label == "LDAC" { 4u8 }
+                else if c.label == "SBC-XQ" { 3u8 }
+                else if c.label == "AAC" { 2u8 }
+                else { 1u8 }
+            if rank > best_rank {
+                best_rank = rank
+                info.best_hifi_profile = c.profile.clone()
+            }
+        }
+        ci += 1u64
+    }
+    if info.active_codec.is_empty() && !info.active_profile.is_empty() {
+        info.active_codec = info.active_profile.clone()
+        info.is_hfp = info.active_profile.starts_with("headset-head-unit")
+    }
+    info
+}
