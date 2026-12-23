@@ -251,8 +251,65 @@ pub fn pkt_read_sound_quality_alt() -> Vec<u8> { encode_tlv_query(CMD_QUALITY_RE
 pub fn pkt_write_sound_quality(high_quality: bool) -> Vec<u8> { encode_tlv_u8(CMD_QUALITY_WRITE, 1u8, if high_quality { 1u8 } else { 0u8 }) }
 pub fn pkt_read_low_latency() -> Vec<u8> { encode_tlv_query(CMD_LOW_LATENCY, [2u8]) }
 pub fn pkt_write_low_latency(on: bool) -> Vec<u8> { encode_tlv_u8(CMD_LOW_LATENCY, 1u8, if on { 1u8 } else { 0u8 }) }
-pub fn pkt_read_eq() -> Vec<u8> { encode_tlv_query(CMD_EQ_READ, [2u8]) }
+pub fn pkt_read_eq() -> Vec<u8> { encode_tlv_query(CMD_EQ_READ, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]) }
 pub fn pkt_write_eq_preset(preset_id: u8) -> Vec<u8> { encode_tlv_u8(CMD_EQ_WRITE, 1u8, preset_id) }
+pub fn pkt_write_eq_custom(mode_id: u8, label: str, bands: [i32]) -> Vec<u8> {
+    let fields = std.bytes.Bytes.with_capacity(64u64)
+    // Tag 1: preset ID (e.g. 100=Custom, 200=Symphony, 201=Hi-Fi Live)
+    fields.push_byte(1u8)
+    fields.push_byte(1u8)
+    fields.push_byte(mode_id)
+    // Tag 2: band count
+    let cnt: u64 = if bands.len() > 10u64 { 10u64 } else { bands.len() }
+    fields.push_byte(2u8)
+    fields.push_byte(1u8)
+    fields.push_byte(cnt.to_u8())
+    // Tag 3: signed i8 gains in 0.1 dB steps (-60..+60 => -6.0..+6.0 dB)
+    fields.push_byte(3u8)
+    fields.push_byte(cnt.to_u8())
+    let i: u64 = 0u64
+    while i < cnt {
+        let v = bands[i]
+        let clamped = if v < -60i32 { -60i32 } else if v > 60i32 { 60i32 } else { v }
+        let b: u8 = if clamped < 0i32 { (256i32 + clamped).to_u8() } else { clamped.to_u8() }
+        fields.push_byte(b)
+        i += 1u64
+    }
+    // Tag 4: UTF-8 label (max 24 bytes — firmware drops writes > 24 bytes)
+    let lbl_raw: [u8] = label
+    let lbl_len: u64 = if lbl_raw.len() > 24u64 { 24u64 } else { lbl_raw.len() }
+    fields.push_byte(4u8)
+    fields.push_byte(lbl_len.to_u8())
+    let li: u64 = 0u64
+    while li < lbl_len {
+        fields.push_byte(lbl_raw[li])
+        li += 1u64
+    }
+    // Tag 5: action (1 = apply & persist to earbud flash)
+    fields.push_byte(5u8)
+    fields.push_byte(1u8)
+    fields.push_byte(1u8)
+    encode_frame(CMD_EQ_WRITE, fields.view_of())
+}
+
+pub fn parse_eq_bands_csv(s: str) -> Option<Vec<i32>> {
+    let parts = s.split(",")
+    if parts.len() != 10u64 { return .None }
+    let out: Vec<i32> = Vec.with_capacity(10u64)
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let tok = parts[i].trim()
+        let v_opt: Option<i64> = try { .Some(std.num.parse_i64(tok)?) } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        let .Some(v) = v_opt else { return .None }
+        let clamped = if v < -60i64 { -60i32 } else if v > 60i64 { 60i32 } else { v.to_i32() }
+        out.push(clamped)
+        i += 1u64
+    }
+    .Some(out)
+}
 pub fn pkt_read_dual_connect() -> Vec<u8> { encode_tlv_query(CMD_DUAL_READ, [1u8]) }
 pub fn pkt_write_dual_connect(on: bool) -> Vec<u8> { encode_tlv_u8(CMD_DUAL_WRITE, 1u8, if on { 1u8 } else { 0u8 }) }
 pub fn pkt_read_info() -> Vec<u8> { encode_tlv_query(CMD_INFO, [3u8, 7u8, 15u8]) }
@@ -372,8 +429,21 @@ pub fn eq_preset_name(id: i32) -> str {
     else if id == 2i32 { "Bass Boost" }
     else if id == 3i32 { "Treble Boost" }
     else if id == 9i32 { "Voices" }
+    else if id == 200i32 { "Symphony" }
+    else if id == 201i32 { "Hi-Fi Live" }
     else if id >= 100i32 || id < 0i32 { "Custom" }
     else { "Preset $id" }
+}
+
+priv fn decode_signed_bands(raw: [u8], mut out: Vec<i32>) {
+    out.clear()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let u = raw[i]
+        let signed = if u >= 128u8 { u.to_i32() - 256i32 } else { u.to_i32() }
+        out.push(signed)
+        i += 1u64
+    }
 }
 
 pub fn parse_eq_response(fields: [TlvField], mut settings: SettingsSnapshot) {
@@ -383,15 +453,26 @@ pub fn parse_eq_response(fields: [TlvField], mut settings: SettingsSnapshot) {
             settings.eq_name = eq_preset_name(settings.eq_preset)
         }
     }
+    let got_curve = false
     if find_tlv(fields, 6u8) is .Some(curve) {
-        if curve.len() > 0u64 && curve.len() <= 10u64 {
-            settings.eq_bands.clear()
-            let i: u64 = 0u64
-            while i < curve.len() {
-                let u = curve[i]
-                let signed = if u >= 128u8 { u.to_i32() - 256i32 } else { u.to_i32() }
-                settings.eq_bands.push(signed)
-                i += 1u64
+        if curve.len() == 10u64 {
+            decode_signed_bands(curve, mut settings.eq_bands)
+            got_curve = true
+        }
+    }
+    // Tag 8 holds 36-byte custom EQ slots persisted in earbud flash:
+    // [0]=mode_id, [1]=band_count (10), [2..12]=10 signed i8 gains, [12..36]=24B label
+    if !got_curve {
+        if find_tlv(fields, 8u8) is .Some(slots) {
+            let off: u64 = 0u64
+            while off + 36u64 <= slots.len() {
+                let mid = slots[off].to_i32()
+                let cnt = slots[off + 1u64].to_u64()
+                if cnt == 10u64 && (mid == settings.eq_preset || mid == 100i32) {
+                    decode_signed_bands(slots[off + 2u64..off + 12u64], mut settings.eq_bands)
+                    if mid == settings.eq_preset { break }
+                }
+                off += 36u64
             }
         }
     }

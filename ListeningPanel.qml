@@ -18,6 +18,16 @@ Ui.PopupCard {
   contentHeight: fittedContentHeight(body.implicitHeight)
 
   property bool settingsOpen: false
+  property bool eqOpen: false
+  readonly property bool mainOpen: !settingsOpen && !eqOpen
+  property var draftBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  readonly property var eqBandLabels: ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+  readonly property var eqCurves: [
+    {title: "eqTargetFlat", action: "custom", bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+    {title: "eqTargetHarman", action: "custom", bands: [25, 20, 5, -10, -5, 5, 15, 25, 15, 10]},
+    {title: "eqTargetSymphony", action: "eq:symphony", bands: [15, 15, 10, -5, 15, 25, 15, -5, 50, 45]},
+    {title: "eqTargetHiFi", action: "eq:hifi", bands: [-5, 20, 30, 10, 0, 0, -25, -10, 10, 0]}
+  ]
   readonly property color accent: Commons.Color.accent
   readonly property color ink: Commons.Color.popups.text
   readonly property color base: Commons.Color.popups.background
@@ -44,8 +54,13 @@ Ui.PopupCard {
     {title: "eqDefault", action: "eq:1", value: 1},
     {title: "eqBass", action: "eq:2", value: 2},
     {title: "eqTreble", action: "eq:3", value: 3},
-    {title: "eqVoices", action: "eq:9", value: 9}
+    {title: "eqVoices", action: "eq:9", value: 9},
+    {title: "eqCustom", action: "openEq", value: 100}
   ]
+  readonly property int activeEqSegment: {
+    const p = controller.settingsState.eq_preset ?? -1
+    return (p >= 100 || p < -1) ? 100 : p
+  }
   readonly property var spatialModes: [
     {title: "off", hint: "spatialOffHint", action: "spatial:0", value: 0},
     {title: "fixed", hint: "fixedHint", action: "spatial:2", value: 2},
@@ -102,14 +117,50 @@ Ui.PopupCard {
 
   function showSettings(value) {
     settingsOpen = value
+    if (value) eqOpen = false
     viewport.contentY = 0
     if (value) backButton.forceActiveFocus()
     else settingsButton.forceActiveFocus()
   }
 
+  function showEq(value) {
+    if (value) {
+      settingsOpen = false
+      syncDraftBands()
+    }
+    eqOpen = value
+    viewport.contentY = 0
+    if (value) eqBackButton.forceActiveFocus()
+  }
+
+  function syncDraftBands() {
+    const saved = controller.settingsState.eq_bands
+    if (saved && saved.length === 10) {
+      draftBands = saved.map(v => Math.max(-60, Math.min(60, Number(v) || 0)))
+    } else {
+      draftBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+  }
+
+  function setDraftBand(idx, val) {
+    const next = draftBands.slice()
+    next[idx] = Math.max(-60, Math.min(60, Math.round(val)))
+    draftBands = next
+  }
+
+  function applyDraftBands() {
+    controller.sendAction("eq:custom:" + draftBands.join(","))
+  }
+
+  function formatDb(tenths) {
+    const db = tenths / 10
+    return (db > 0 ? "+" : "") + db.toFixed(1)
+  }
+
   onOpenChanged: {
     if (open) {
       settingsOpen = false
+      eqOpen = false
       viewport.contentY = 0
     }
   }
@@ -122,7 +173,7 @@ Ui.PopupCard {
     contentWidth: width
     contentHeight: body.implicitHeight
     interactive: contentHeight > height
-    Keys.onEscapePressed: panel.settingsOpen ? panel.showSettings(false) : panel.close()
+    Keys.onEscapePressed: panel.settingsOpen ? panel.showSettings(false) : (panel.eqOpen ? panel.showEq(false) : panel.close())
 
     Controls.ScrollBar.vertical: Controls.ScrollBar {
       policy: viewport.contentHeight > viewport.height ? Controls.ScrollBar.AsNeeded : Controls.ScrollBar.AlwaysOff
@@ -136,7 +187,7 @@ Ui.PopupCard {
       // ── Hero Card (Gradient + 12-Bar Audio Waveform) ───────────────────
       Rectangle {
         id: hero
-        visible: !panel.settingsOpen
+        visible: panel.mainOpen
         Layout.fillWidth: true
         implicitHeight: Math.max(panel.dp(78), heroContent.implicitHeight + panel.dp(24))
         radius: panel.dp(14)
@@ -232,7 +283,7 @@ Ui.PopupCard {
 
       // ── Battery Strip (Connected & Nearby FDEE) ────────────────────────
       ColumnLayout {
-        visible: !panel.settingsOpen
+        visible: panel.mainOpen
         Layout.fillWidth: true
         spacing: panel.dp(6)
 
@@ -264,7 +315,7 @@ Ui.PopupCard {
       Rectangle {
         id: nowPlaying
         readonly property var player: panel.controller.mediaPlayer
-        visible: !panel.settingsOpen && !!player
+        visible: panel.mainOpen && !!player
         Layout.fillWidth: true
         implicitHeight: playback.implicitHeight + panel.dp(18)
         color: panel.surface
@@ -323,7 +374,7 @@ Ui.PopupCard {
 
       // ── Noise Control & Strength / Awareness Voice Boost ───────────────
       ColumnLayout {
-        visible: !panel.settingsOpen && panel.controller.connected
+        visible: panel.mainOpen && panel.controller.connected
         Layout.fillWidth: true
         spacing: panel.dp(7)
 
@@ -380,7 +431,7 @@ Ui.PopupCard {
 
       // ── Audio Quality: Live PipeWire Codec + Hardware EQ ───────────────
       ColumnLayout {
-        visible: !panel.settingsOpen && panel.controller.connected && (panel.a2dpCodecOptions.length > 0 || panel.controller.hasSetting("eq_preset"))
+        visible: panel.mainOpen && panel.controller.connected && (panel.a2dpCodecOptions.length > 0 || panel.controller.hasSetting("eq_preset"))
         Layout.fillWidth: true
         spacing: panel.dp(7)
 
@@ -420,16 +471,28 @@ Ui.PopupCard {
           Segments {
             compact: true
             options: panel.eqPresets
-            chosen: panel.controller.settingsState.eq_preset ?? -1
+            chosen: panel.activeEqSegment
             enabled: !panel.controller.controlBusy
-            onPicked: action => panel.controller.sendAction(action)
+            onPicked: action => {
+              if (action === "openEq") panel.showEq(true)
+              else panel.controller.sendAction(action)
+            }
           }
+        }
+
+        Action {
+          visible: panel.controller.hasSetting("eq_preset")
+          Layout.fillWidth: true
+          enabled: !panel.controller.controlBusy
+          text: panel.strings.t("eqTuneButton")
+          iconText: "\u{F062E}"
+          onClicked: panel.showEq(true)
         }
       }
 
       // ── Spatial Audio ──────────────────────────────────────────────────
       ColumnLayout {
-        visible: !panel.settingsOpen && panel.controller.hasSetting("spatial")
+        visible: panel.mainOpen && panel.controller.hasSetting("spatial")
         Layout.fillWidth: true
         spacing: panel.dp(7)
 
@@ -447,6 +510,191 @@ Ui.PopupCard {
           color: panel.muted
           wrapMode: Text.WordWrap
           text: panel.strings.t(panel.spatialModes.find(mode => mode.value === panel.controller.settingsState.spatial)?.hint || "spatialOffHint")
+        }
+      }
+
+      // ── 10-Band On-Bud Hardware DSP EQ Sub-Page ────────────────────────
+      ColumnLayout {
+        visible: panel.eqOpen
+        Layout.fillWidth: true
+        spacing: panel.dp(10)
+
+        Action {
+          id: eqBackButton
+          Layout.fillWidth: true
+          text: panel.strings.t("backToListening")
+          iconText: Commons.I18n.rightToLeft ? "\u{F0054}" : "\u{F004D}"
+          onClicked: panel.showEq(false)
+        }
+
+        SectionTitle { text: panel.strings.t("eqPageTitle") }
+
+        Copy {
+          Layout.fillWidth: true
+          color: panel.muted
+          wrapMode: Text.WordWrap
+          text: panel.strings.t("eqPageHint")
+        }
+
+        // Quick DSP Target Curves
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: panel.dp(4)
+          Repeater {
+            model: panel.eqCurves
+            Controls.Button {
+              id: curveBtn
+              required property var modelData
+              Layout.fillWidth: true
+              Layout.preferredWidth: 1
+              implicitHeight: panel.dp(30)
+              hoverEnabled: true
+              enabled: !panel.controller.controlBusy
+              text: panel.strings.t(modelData.title)
+              onClicked: {
+                panel.draftBands = modelData.bands.slice()
+                if (modelData.action === "custom") panel.applyDraftBands()
+                else panel.controller.sendAction(modelData.action)
+              }
+              background: Rectangle {
+                radius: panel.dp(7)
+                color: curveBtn.hovered ? panel.highlighted : panel.surface
+                border.color: curveBtn.activeFocus ? panel.accent : panel.stroke
+              }
+              contentItem: Copy {
+                text: curveBtn.text
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                font.pixelSize: Commons.Style.font.bodySmall
+                font.weight: Font.Medium
+                elide: Text.ElideRight
+              }
+              leftPadding: panel.dp(2)
+              rightPadding: panel.dp(2)
+            }
+          }
+        }
+
+        // 10-Band Vertical Sliders (31 Hz .. 16 kHz, -6.0 .. +6.0 dB)
+        Rectangle {
+          Layout.fillWidth: true
+          implicitHeight: panel.dp(186)
+          radius: panel.dp(10)
+          color: panel.surface
+          border.color: panel.stroke
+
+          // Center 0 dB reference line
+          Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: panel.dp(8)
+            anchors.rightMargin: panel.dp(8)
+            anchors.verticalCenter: parent.verticalCenter
+            height: 1
+            color: panel.stroke
+            opacity: 0.9
+          }
+
+          RowLayout {
+            anchors.fill: parent
+            anchors.margins: panel.dp(8)
+            spacing: panel.dp(2)
+
+            Repeater {
+              model: 10
+              ColumnLayout {
+                required property int index
+                readonly property int bandVal: panel.draftBands[index] ?? 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: panel.dp(4)
+
+                Copy {
+                  Layout.fillWidth: true
+                  horizontalAlignment: Text.AlignHCenter
+                  text: panel.formatDb(bandVal)
+                  font.pixelSize: Commons.Style.font.caption
+                  color: bandVal === 0 ? panel.muted : panel.accent
+                  font.weight: bandVal === 0 ? Font.Normal : Font.DemiBold
+                }
+
+                Controls.Slider {
+                  id: bandSlider
+                  Layout.alignment: Qt.AlignHCenter
+                  Layout.fillHeight: true
+                  orientation: Qt.Vertical
+                  from: -60
+                  to: 60
+                  stepSize: 5
+                  snapMode: Controls.Slider.SnapAlways
+                  value: bandVal
+                  enabled: !panel.controller.controlBusy
+                  onMoved: panel.setDraftBand(index, value)
+
+                  background: Rectangle {
+                    x: bandSlider.leftPadding + bandSlider.availableWidth / 2 - width / 2
+                    y: bandSlider.topPadding
+                    width: panel.dp(4)
+                    height: bandSlider.availableHeight
+                    radius: width / 2
+                    color: panel.stroke
+
+                    Rectangle {
+                      readonly property real midY: parent.height / 2
+                      readonly property real posY: bandSlider.visualPosition * parent.height
+                      width: parent.width
+                      radius: width / 2
+                      y: Math.min(midY, posY)
+                      height: Math.abs(posY - midY)
+                      color: panel.accent
+                    }
+                  }
+
+                  handle: Rectangle {
+                    x: bandSlider.leftPadding + bandSlider.availableWidth / 2 - width / 2
+                    y: bandSlider.topPadding + bandSlider.visualPosition * (bandSlider.availableHeight - height)
+                    width: panel.dp(14)
+                    height: panel.dp(14)
+                    radius: width / 2
+                    color: bandSlider.pressed ? panel.accent : panel.ink
+                    border.color: panel.accent
+                    border.width: panel.dp(2)
+                  }
+                }
+
+                Copy {
+                  Layout.fillWidth: true
+                  horizontalAlignment: Text.AlignHCenter
+                  text: panel.eqBandLabels[index]
+                  font.pixelSize: Commons.Style.font.caption
+                  color: panel.muted
+                }
+              }
+            }
+          }
+        }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: panel.dp(6)
+
+          Action {
+            Layout.fillWidth: true
+            enabled: !panel.controller.controlBusy
+            text: panel.strings.t("eqApply")
+            iconText: "\u{F012C}"
+            onClicked: panel.applyDraftBands()
+          }
+
+          Action {
+            enabled: !panel.controller.controlBusy
+            text: panel.strings.t("eqReset")
+            iconText: "\u{F0450}"
+            onClicked: {
+              panel.draftBands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+              panel.applyDraftBands()
+            }
+          }
         }
       }
 
@@ -550,7 +798,7 @@ Ui.PopupCard {
       }
 
       RowLayout {
-        visible: !panel.settingsOpen && panel.controller.playbackVolumePercent > 100
+        visible: panel.mainOpen && panel.controller.playbackVolumePercent > 100
         Layout.fillWidth: true
         spacing: panel.dp(8)
 
@@ -570,7 +818,7 @@ Ui.PopupCard {
 
       // ── Footer Action Bar ──────────────────────────────────────────────
       Rectangle {
-        visible: !panel.settingsOpen
+        visible: panel.mainOpen
         Layout.fillWidth: true
         implicitHeight: Math.max(panel.dp(51), footer.implicitHeight + panel.dp(12))
         color: panel.surface

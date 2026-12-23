@@ -258,6 +258,44 @@ priv fn read_full_state(mut link: RfcommLink) -> freebuds_proto.ReadingSnapshot 
     rd
 }
 
+priv fn read_lite_state(mut link: RfcommLink, prev: freebuds_proto.ReadingSnapshot) -> freebuds_proto.ReadingSnapshot needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
+    // Low-power idle poll: only 2 RFCOMM frames (mode + battery) instead of 11.
+    let rd = freebuds_proto.ReadingSnapshot {
+        mode: prev.mode,
+        level: prev.level,
+        batteries: prev.batteries,
+        settings: freebuds_proto.SettingsSnapshot {
+            spatial: prev.settings.spatial,
+            head_motion: prev.settings.head_motion,
+            wear: prev.settings.wear,
+            single_anc: prev.settings.single_anc,
+            sound_quality: prev.settings.sound_quality,
+            low_latency: prev.settings.low_latency,
+            dual_connect: prev.settings.dual_connect,
+            eq_preset: prev.settings.eq_preset,
+            eq_name: prev.settings.eq_name.clone(),
+            eq_bands: prev.settings.eq_bands.clone(),
+        },
+        fw_ver: prev.fw_ver.clone(),
+        confirmed: true,
+    }
+    let mode_tlvs = rfcomm_request(mut link, freebuds_proto.pkt_read_mode(), freebuds_proto.CMD_READ_MODE, .None, 1200i32)?
+    if freebuds_proto.parse_mode_response(mode_tlvs) is .Some((m, lv)) {
+        rd.mode = m
+        rd.level = lv
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_battery(), freebuds_proto.CMD_BATTERY, .None, 900i32) is .Some(bt) {
+        rd.batteries = freebuds_proto.parse_battery_response(bt)
+    }
+    rd
+}
+
+priv fn poll_rfcomm_lite(address: str, prev: freebuds_proto.ReadingSnapshot) -> freebuds_proto.ReadingSnapshot needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
+    let link = rfcomm_open(address, 1u8, 2000i32)?
+    defer rfcomm_close(move link)
+    read_lite_state(mut link, prev)?
+}
+
 priv fn apply_rfcomm_action(address: str, action: str) -> freebuds_proto.ReadingSnapshot needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
     let link = rfcomm_open(address, 1u8, 2000i32)?
     defer rfcomm_close(move link)
@@ -326,6 +364,18 @@ priv fn apply_rfcomm_action(address: str, action: str) -> freebuds_proto.Reading
         let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(3u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
     } else if action == "eq:9" {
         let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(9u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
+    } else if action == "eq:symphony" {
+        let curve: Vec<i32> = [15i32, 15i32, 10i32, -5i32, 15i32, 25i32, 15i32, -5i32, 50i32, 45i32]
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_custom(200u8, "200", curve), freebuds_proto.CMD_EQ_WRITE, .None, 800i32)
+    } else if action == "eq:hifi" {
+        let curve: Vec<i32> = [-5i32, 20i32, 30i32, 10i32, 0i32, 0i32, -25i32, -10i32, 10i32, 0i32]
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_custom(201u8, "201", curve), freebuds_proto.CMD_EQ_WRITE, .None, 800i32)
+    } else if action.starts_with("eq:custom:") {
+        let csv = action[10u64..action.len()].clone()
+        let .Some(bands) = freebuds_proto.parse_eq_bands_csv(csv) else {
+            fail RfcommError.InvalidAction { action: action.clone() }
+        }
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_custom(100u8, "Custom", bands), freebuds_proto.CMD_EQ_WRITE, .None, 800i32)
     } else if action == "dualConnect:1" {
         let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_dual_connect(true), freebuds_proto.CMD_DUAL_WRITE, .None, 700i32)
     } else if action == "dualConnect:0" {
@@ -518,7 +568,8 @@ pub struct DaemonState {
     pub status_error: str,
 }
 
-priv fn build_snapshot(mut st: DaemonState, poll_rfcomm: bool) -> freebuds_proto.DeviceSnapshot needs { BtRfcomm, std.sys.Process, std.sys.Clock } {
+priv fn build_snapshot(mut st: DaemonState, poll_mode: u8) -> freebuds_proto.DeviceSnapshot needs { BtRfcomm, std.sys.Process, std.sys.Clock } {
+    // poll_mode: 0 = quick (BlueZ+PipeWire only), 1 = lite RFCOMM (mode+battery), 2 = full RFCOMM
     let t0 = std.sys.Clock.now()
     let connected = false
     let has_nearby = false
@@ -547,8 +598,19 @@ priv fn build_snapshot(mut st: DaemonState, poll_rfcomm: bool) -> freebuds_proto
                     }
                 }
             }
-            if poll_rfcomm {
+            if poll_mode == 2u8 || (poll_mode == 1u8 && !st.has_reading) {
                 match try { apply_rfcomm_action(st.address, "status")? } {
+                    .Ok(rd) => {
+                        st.last_reading = rd
+                        st.has_reading = true
+                        st.status_error = ""
+                    }
+                    .Err(_) => {
+                        st.status_error = "rfcommUnavailable"
+                    }
+                }
+            } else if poll_mode == 1u8 {
+                match try { poll_rfcomm_lite(st.address, st.last_reading)? } {
                     .Ok(rd) => {
                         st.last_reading = rd
                         st.has_reading = true
@@ -628,11 +690,15 @@ priv fn emit_snapshot(snap: freebuds_proto.DeviceSnapshot, mut out: std.bytes.By
 
 priv fn handle_command(mut st: DaemonState, cmd: str, mut out: std.bytes.Bytes) -> bool needs { BtRfcomm, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if cmd == "poll" || cmd == "status" {
-        let snap = build_snapshot(mut st, true)
+        let snap = build_snapshot(mut st, 2u8)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd == "poll_lite" {
+        let snap = build_snapshot(mut st, 1u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd == "quick" {
-        let snap = build_snapshot(mut st, false)
+        let snap = build_snapshot(mut st, 0u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd.starts_with("set ") {
@@ -650,7 +716,7 @@ priv fn handle_command(mut st: DaemonState, cmd: str, mut out: std.bytes.Bytes) 
                 }
             }
         }
-        let snap = build_snapshot(mut st, false)
+        let snap = build_snapshot(mut st, 0u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd.starts_with("codec ") {
@@ -665,7 +731,7 @@ priv fn handle_command(mut st: DaemonState, cmd: str, mut out: std.bytes.Bytes) 
             }
             st.status_error = if ok { "" } else { "codecSwitchFailed" }
         }
-        let snap = build_snapshot(mut st, false)
+        let snap = build_snapshot(mut st, 0u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd.starts_with("pref ") {
@@ -676,21 +742,21 @@ priv fn handle_command(mut st: DaemonState, cmd: str, mut out: std.bytes.Bytes) 
         else if rest == "reconnect off" { st.prefs.reconnect = false; save_prefs(st.prefs) }
         else if rest == "media on" { st.prefs.media = true; save_prefs(st.prefs) }
         else if rest == "media off" { st.prefs.media = false; save_prefs(st.prefs) }
-        let snap = build_snapshot(mut st, false)
+        let snap = build_snapshot(mut st, 0u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd == "connect" {
         if !st.path.is_empty() {
             let _ = run_cmd("busctl", ["call", "org.bluez", st.path.clone(), "org.bluez.Device1", "Connect"], 8000u64)
         }
-        let snap = build_snapshot(mut st, true)
+        let snap = build_snapshot(mut st, 2u8)
         return emit_snapshot(snap, mut out)
     }
     if cmd == "disconnect" {
         if !st.path.is_empty() {
             let _ = run_cmd("busctl", ["call", "org.bluez", st.path.clone(), "org.bluez.Device1", "Disconnect"], 4000u64)
         }
-        let snap = build_snapshot(mut st, false)
+        let snap = build_snapshot(mut st, 0u8)
         return emit_snapshot(snap, mut out)
     }
     true
@@ -753,15 +819,15 @@ pub fn main() -> u8 {
             run_daemon(mut st)
         } else if args.len() >= 2u64 && args[0] == "set" {
             let out = std.bytes.Bytes.with_capacity(2048u64)
-            let _ = build_snapshot(mut st, false)
+            let _ = build_snapshot(mut st, 0u8)
             let _ = handle_command(mut st, "set ${args[1]}", mut out)
         } else if args.len() >= 2u64 && args[0] == "codec" {
             let out = std.bytes.Bytes.with_capacity(2048u64)
-            let _ = build_snapshot(mut st, false)
+            let _ = build_snapshot(mut st, 0u8)
             let _ = handle_command(mut st, "codec ${args[1]}", mut out)
         } else {
             let out = std.bytes.Bytes.with_capacity(2048u64)
-            let snap = build_snapshot(mut st, true)
+            let snap = build_snapshot(mut st, 2u8)
             let _ = emit_snapshot(snap, mut out)
         }
         0u8
