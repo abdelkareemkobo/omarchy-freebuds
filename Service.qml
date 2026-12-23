@@ -21,6 +21,7 @@ Singleton {
   }
 
   function poll() { _send("poll") }
+  function pollLite() { _send("poll_lite") }
   function quick() { _send("quick") }
   function setAction(action) { busy = true; _send("set " + action) }
   function setCodec(profile) { busy = true; _send("codec " + profile) }
@@ -55,22 +56,22 @@ Singleton {
     }
   }
 
-  // Fast BlueZ + PipeWire poll every 4s (also enforces Anti-HFP Hi-Fi Lock)
+  // Fast local BlueZ + PipeWire check every 6s (zero earbud RFCOMM traffic; enforces Anti-HFP Hi-Fi Lock)
   Timer {
     id: quickTimer
-    interval: 4000
+    interval: 6000
     repeat: true
     running: root.active && daemon.running
     onTriggered: root.quick()
   }
 
-  // Full RFCOMM battery/settings poll every 15s while connected
+  // Battery-friendly RFCOMM poll: 2-packet lite poll every 90s when closed, full poll every 20s when open
   Timer {
     id: rfcommTimer
-    interval: 15000
+    interval: root.openPanels > 0 ? 20000 : 90000
     repeat: true
     running: root.active && daemon.running && !!(root.snap && root.snap.connected)
-    onTriggered: root.poll()
+    onTriggered: root.openPanels > 0 ? root.poll() : root.pollLite()
   }
 
   Timer {

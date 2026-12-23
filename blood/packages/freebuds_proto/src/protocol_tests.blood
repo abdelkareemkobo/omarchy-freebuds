@@ -24,11 +24,50 @@ test "freebuds_proto: wire frames match exact captured FreeBuds 7i HuaweiPods pa
     assert pkt_read_wear() == hex_bytes("5A0005002B110100772A")
     assert pkt_read_head_motion() == hex_bytes("5A0006002BB401010B289B")
     assert pkt_read_spatial() == hex_bytes("5A000A002BB4010118020003009B3F")
-    assert pkt_read_eq() == hex_bytes("5A0005002B4A02008C46")
     assert pkt_read_sound_quality() == hex_bytes("5A0005002BA30101F794")
     assert pkt_write_spatial(0u8) == hex_bytes("5A0009002BB401011802010060ED")
     assert pkt_write_spatial(1u8) == hex_bytes("5A0009002BB401011802010170CC")
     assert pkt_write_spatial(2u8) == hex_bytes("5A0009002BB401011802010240AF")
+}
+
+test "freebuds_proto: 10-band custom hardware EQ encode, CSV parse, and live 2B4A decode" {
+    let .Some(parsed) = parse_eq_bands_csv("15, 10, 0, -10, 0, 10, 15, 20, 15, 99") else {
+        assert false; return
+    }
+    assert parsed.len() == 10u64
+    assert parsed[3] == -10i32
+    assert parsed[9] == 60i32 // clamped to +6.0 dB
+    assert parse_eq_bands_csv("1,2,3").is_none()
+
+    let pkt = pkt_write_eq_custom(100u8, "Custom", parsed)
+    let (_, fr_opt) = extract_next_frame(pkt)
+    let .Some(fr) = fr_opt else { assert false; return }
+    assert fr.cmd == CMD_EQ_WRITE
+    let .Some(tlvs) = decode_tlvs(fr.payload) else { assert false; return }
+    assert find_tlv(tlvs, 1u8) == .Some([100u8])
+    assert find_tlv(tlvs, 2u8) == .Some([10u8])
+    assert find_tlv(tlvs, 5u8) == .Some([1u8])
+    let .Some(curve) = find_tlv(tlvs, 3u8) else { assert false; return }
+    assert curve.len() == 10u64
+    assert curve[0] == 0x0Fu8
+    assert curve[3] == 0xF6u8 // -10 in two's complement i8
+
+    // Decode exact live 2B4A response captured from HUAWEI FreeBuds 7i (HarmonyOS 6.0.0.226)
+    let live_pl = hex_bytes("01010102016403040102030904010105010a060a0f0a00f6000a0f140f0a0718437573746f6d0000000000000000000000000000000000000824640a0f0a00f6000a0f140f0a437573746f6d000000000000000000000000000000000000")
+    let .Some(live_tlvs) = decode_tlvs(live_pl) else { assert false; return }
+    let st = empty_settings()
+    parse_eq_response(live_tlvs, mut st)
+    assert st.eq_preset == 100i32
+    assert st.eq_name == "Custom"
+    assert st.eq_bands == [15i32, 10i32, 0i32, -10i32, 0i32, 10i32, 15i32, 20i32, 15i32, 10i32]
+
+    // When active preset is Default (1), saved custom slot 100 from Tag 8 is still loaded
+    let slot_only_pl = hex_bytes("0101010201010304010203090401010824640a0f0a00f6000a0f140f0a437573746f6d000000000000000000000000000000000000")
+    let .Some(slot_tlvs) = decode_tlvs(slot_only_pl) else { assert false; return }
+    let st2 = empty_settings()
+    parse_eq_response(slot_tlvs, mut st2)
+    assert st2.eq_preset == 1i32
+    assert st2.eq_bands == [15i32, 10i32, 0i32, -10i32, 0i32, 10i32, 15i32, 20i32, 15i32, 10i32]
 }
 
 test "freebuds_proto: streaming extractor skips noise, rejects bad CRC, and handles truncation" {
