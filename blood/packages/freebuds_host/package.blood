@@ -1,0 +1,15 @@
+Package {
+    name: "freebuds_host",
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock],
+    test_caps: [.Fs, .Env, .Stdio, .Process, .Clock],
+    deps: [
+        Dep { name: "freebuds_proto", caps: [] },
+    ],
+    ffi: Ffi {
+        symbols: ["bt_rfcomm_*"],
+        linux: Link {
+            c_sources: ["c_src/bt_rfcomm.c"],
+            c_flags: ["-std=c23", "-O3"],
+        },
+    },
+}

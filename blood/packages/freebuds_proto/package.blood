@@ -1,0 +1,5 @@
+Package {
+    name: "freebuds_proto",
+    caps: [],
+    test_caps: [],
+}

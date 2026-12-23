@@ -1,0 +1,92 @@
+namespace freebuds_proto;
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let raw: [u8] = hex
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let hi = hex_nibble(raw[i])
+        let lo = hex_nibble(raw[i + 1u64])
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else { 0u8 }
+}
+
+test "freebuds_proto: wire frames match exact captured FreeBuds 7i HuaweiPods packets byte-for-byte" {
+    assert pkt_read_wear() == hex_bytes("5A0005002B110100772A")
+    assert pkt_read_head_motion() == hex_bytes("5A0006002BB401010B289B")
+    assert pkt_read_spatial() == hex_bytes("5A000A002BB4010118020003009B3F")
+    assert pkt_read_eq() == hex_bytes("5A0005002B4A02008C46")
+    assert pkt_read_sound_quality() == hex_bytes("5A0005002BA30101F794")
+    assert pkt_write_spatial(0u8) == hex_bytes("5A0009002BB401011802010060ED")
+    assert pkt_write_spatial(1u8) == hex_bytes("5A0009002BB401011802010170CC")
+    assert pkt_write_spatial(2u8) == hex_bytes("5A0009002BB401011802010240AF")
+}
+
+test "freebuds_proto: streaming extractor skips noise, rejects bad CRC, and handles truncation" {
+    let valid = pkt_read_battery()
+    let stream: Vec<u8> = [0xFFu8, 0x00u8, 0x5Au8, 0x00u8, 0x01u8] // garbage + invalid size
+    let i: u64 = 0u64
+    while i < valid.len() { stream.push(valid[i]); i += 1u64 }
+
+    let (consumed, frame_opt) = extract_next_frame(stream)
+    assert consumed == stream.len()
+    let .Some(fr) = frame_opt else { assert false; return }
+    assert fr.cmd == CMD_BATTERY
+
+    // Truncated packet returns None without panicking
+    let trunc: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < valid.len() - 2u64 { trunc.push(valid[j]); j += 1u64 }
+    let (c2, f2) = extract_next_frame(trunc)
+    assert c2 == 0u64
+    assert f2.is_none()
+
+    // Corrupt CRC byte is skipped safely
+    let bad = valid.clone()
+    let last_idx = bad.len() - 1u64
+    bad[last_idx] = bad[last_idx] ^ 0xFFu8
+    let (_, f3) = extract_next_frame(bad)
+    assert f3.is_none()
+}
+
+test "freebuds_proto: decodes live captured FreeBuds 7i FDEE proximity beacon" {
+    // Real ServiceData captured from E8:1E:92:4B:26:4C (case 100% charging, L/R charging/nearby)
+    let raw = hex_bytes("010203ff0c0000016302034aabe41a19f411")
+    let .Some((bat, lid)) = decode_fdee_beacon(raw) else { assert false; return }
+    assert lid == "open"
+    assert bat.has_case && bat.case_pct == 100u8 && bat.case_charging
+    assert bat.has_left && bat.left_pct == 26u8
+    assert bat.has_right && bat.right_pct == 25u8
+}
+
+test "freebuds_proto: parses PipeWire card profiles and prioritizes LDAC > SBC-XQ > AAC" {
+    let sample = """
+Card #134
+\tName: bluez_card.E8_1E_92_4B_26_4C
+\tProfiles:
+\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+\t\ta2dp-sink-sbc: High Fidelity Playback (A2DP Sink, codec SBC) (sinks: 1, sources: 0, priority: 132, available: yes)
+\t\ta2dp-sink-sbc_xq: High Fidelity Playback (A2DP Sink, codec SBC-XQ) (sinks: 1, sources: 0, priority: 131, available: yes)
+\t\ta2dp-sink: High Fidelity Playback (A2DP Sink, codec AAC) (sinks: 1, sources: 0, priority: 133, available: yes)
+\t\ta2dp-sink-ldac: High Fidelity Playback (A2DP Sink, codec LDAC) (sinks: 1, sources: 0, priority: 134, available: yes)
+\t\theadset-head-unit: Headset Head Unit (HSP/HFP, codec MSBC) (sinks: 1, sources: 1, priority: 6, available: yes)
+\tActive Profile: headset-head-unit
+\tPorts:
+"""
+    let card = parse_pipewire_card(sample, "E8:1E:92:4B:26:4C")
+    assert card.card_name == "bluez_card.E8_1E_92_4B_26_4C"
+    assert card.is_hfp
+    assert card.active_codec == "HFP mSBC"
+    assert card.has_ldac
+    assert card.has_sbc_xq
+    assert card.best_hifi_profile == "a2dp-sink-ldac"
+}

@@ -28,19 +28,45 @@ Ui.PopupCard {
   readonly property color warning: Commons.Color.urgent
   readonly property string family: "sans-serif"
   readonly property string iconFamily: Commons.Style.font.family
+
   readonly property var listeningModes: [
     {title: "off", action: "off", value: 0},
     {title: "anc", hint: "ancHint", action: "anc", value: 1},
     {title: "awareness", hint: "awarenessHint", action: "awareness", value: 2}
+  ]
+  readonly property var ancLevels: [
+    {title: "cozy", action: "cozy", value: 0},
+    {title: "dynamic", action: "dynamic", value: 1},
+    {title: "general", action: "general", value: 2},
+    {title: "ultra", action: "ultra", value: 3}
+  ]
+  readonly property var eqPresets: [
+    {title: "eqDefault", action: "eq:1", value: 1},
+    {title: "eqBass", action: "eq:2", value: 2},
+    {title: "eqTreble", action: "eq:3", value: 3},
+    {title: "eqVoices", action: "eq:9", value: 9}
   ]
   readonly property var spatialModes: [
     {title: "off", hint: "spatialOffHint", action: "spatial:0", value: 0},
     {title: "fixed", hint: "fixedHint", action: "spatial:2", value: 2},
     {title: "headTracked", hint: "headTrackedHint", action: "spatial:1", value: 1}
   ]
-  readonly property var automation: [
-    {title: "media", hint: "mediaHint"}, {title: "reconnect", hint: "reconnectHint"}
-  ]
+
+  readonly property var a2dpCodecOptions: {
+    const info = controller.audioInfo
+    if (!info || !info.codecs) return []
+    return info.codecs
+      .filter(c => c.is_a2dp)
+      .map((c, idx) => ({title: c.label, rawLabel: true, action: c.profile, value: idx, profile: c.profile}))
+  }
+  readonly property int activeCodecIndex: {
+    const info = controller.audioInfo
+    if (!info) return -1
+    for (let i = 0; i < a2dpCodecOptions.length; i++) {
+      if (a2dpCodecOptions[i].profile === info.active_profile) return i
+    }
+    return -1
+  }
 
   function dp(amount) { return Commons.Style.space(amount) }
 
@@ -51,13 +77,27 @@ Ui.PopupCard {
   }
 
   function statusLabel() {
-    if (!controller.earbuds) return strings.t("unpaired")
-    switch (controller.earbuds.state) {
-    case BluetoothDeviceState.Connecting: return strings.t("connecting")
-    case BluetoothDeviceState.Disconnecting: return strings.t("disconnecting")
-    default:
-      return strings.t(controller.connected ? "connected" : controller.nearby ? "nearby" : "disconnected")
+    if (!controller.earbuds && !controller.address) return strings.t("unpaired")
+    if (controller.earbuds) {
+      if (controller.earbuds.state === BluetoothDeviceState.Connecting) return strings.t("connecting")
+      if (controller.earbuds.state === BluetoothDeviceState.Disconnecting) return strings.t("disconnecting")
     }
+    if (controller.connected) {
+      return controller.outputCodec
+        ? strings.t("connectedCodec").arg(controller.outputCodec)
+        : strings.t("connected")
+    }
+    return strings.t(controller.nearby ? "nearby" : "disconnected")
+  }
+
+  function outputLabel() {
+    const profile = controller.outputProfile
+    const codec = controller.outputCodec
+    if (profile.startsWith("a2dp-sink"))
+      return codec ? strings.t("stereoCodec").arg(codec) : strings.t("stereoOutput")
+    if (profile.startsWith("headset-head-unit"))
+      return codec ? strings.t("handsFreeCodec").arg(codec) : strings.t("handsFreeOutput")
+    return codec || strings.t("activeOutput")
   }
 
   function showSettings(value) {
@@ -93,6 +133,7 @@ Ui.PopupCard {
       width: viewport.width
       spacing: panel.dp(14)
 
+      // ── Hero Card (Gradient + 12-Bar Audio Waveform) ───────────────────
       Rectangle {
         id: hero
         visible: !panel.settingsOpen
@@ -153,9 +194,7 @@ Ui.PopupCard {
             spacing: panel.dp(4)
             Copy {
               Layout.fillWidth: true
-              text: panel.controller.earbuds
-                ? (panel.controller.earbuds.deviceName || panel.controller.earbuds.name)
-                : panel.strings.t("title")
+              text: panel.controller.deviceTitle || panel.strings.t("title")
               font.pixelSize: Commons.Style.font.heading
               font.weight: Font.Bold
               elide: Text.ElideRight
@@ -167,12 +206,15 @@ Ui.PopupCard {
                 Layout.preferredWidth: panel.dp(6)
                 Layout.preferredHeight: panel.dp(6)
                 radius: width / 2
-                color: panel.controller.connected || panel.controller.nearby ? panel.accent : panel.muted
+                color: panel.controller.connected && panel.controller.audioInfo && panel.controller.audioInfo.is_hfp
+                  ? panel.warning
+                  : (panel.controller.connected || panel.controller.nearby ? panel.accent : panel.muted)
               }
               Copy {
                 Layout.fillWidth: true
                 text: panel.statusLabel()
-                color: panel.muted
+                color: panel.controller.connected && panel.controller.audioInfo && panel.controller.audioInfo.is_hfp
+                  ? panel.warning : panel.muted
                 wrapMode: Text.WordWrap
               }
             }
@@ -188,6 +230,7 @@ Ui.PopupCard {
         }
       }
 
+      // ── Battery Strip (Connected & Nearby FDEE) ────────────────────────
       ColumnLayout {
         visible: !panel.settingsOpen
         Layout.fillWidth: true
@@ -204,7 +247,7 @@ Ui.PopupCard {
               Layout.fillWidth: true
               Layout.preferredWidth: 1
               label: panel.strings.t(modelData)
-              reading: panel.controller.displayedBatteries[modelData] || null
+              reading: panel.controller.activeBatteries[modelData] || null
             }
           }
         }
@@ -215,19 +258,9 @@ Ui.PopupCard {
           label: panel.strings.t("batteryTitle")
           reading: ({percent: panel.controller.battery, charging: false})
         }
-
-        Copy {
-          visible: !panel.controller.connected && !panel.controller.nearby && panel.controller.batteryParts.length > 0
-          Layout.fillWidth: true
-          text: panel.controller.controls
-            ? panel.strings.t("lastReading").arg(Qt.locale(Commons.I18n.formatLocale).toString(
-                new Date(panel.controller.controls.observedAt * 1000), Locale.ShortFormat))
-            : ""
-          color: panel.muted
-          wrapMode: Text.WordWrap
-        }
       }
 
+      // ── Now Playing (MPRIS) ────────────────────────────────────────────
       Rectangle {
         id: nowPlaying
         readonly property var player: panel.controller.mediaPlayer
@@ -288,8 +321,9 @@ Ui.PopupCard {
         }
       }
 
+      // ── Noise Control & Strength / Awareness Voice Boost ───────────────
       ColumnLayout {
-        visible: !panel.settingsOpen && panel.controller.supportsControls
+        visible: !panel.settingsOpen && panel.controller.connected
         Layout.fillWidth: true
         spacing: panel.dp(7)
 
@@ -297,25 +331,25 @@ Ui.PopupCard {
 
         Segments {
           options: panel.listeningModes
-          chosen: panel.controller.controls ? panel.controller.controls.mode : -1
-          enabled: !!panel.controller.controls && !panel.controller.controlBusy
-          onPicked: action => panel.controller.refresh(action)
+          chosen: panel.controller.reading ? panel.controller.reading.mode : -1
+          enabled: !!panel.controller.reading && !panel.controller.controlBusy
+          onPicked: action => panel.controller.sendAction(action)
         }
 
         Copy {
-          visible: !panel.controller.controls || panel.controller.controls.mode !== 0
+          visible: !panel.controller.reading || panel.controller.reading.mode !== 0
           Layout.fillWidth: true
           color: panel.muted
           wrapMode: Text.WordWrap
           text: {
-            if (!panel.controller.controls) return panel.strings.t("reading")
-            const hint = panel.listeningModes[panel.controller.controls.mode].hint
-            return hint ? panel.strings.t(hint) : ""
+            if (!panel.controller.reading) return panel.strings.t("reading")
+            const m = panel.listeningModes[panel.controller.reading.mode]
+            return (m && m.hint) ? panel.strings.t(m.hint) : ""
           }
         }
 
         RowLayout {
-          visible: !!panel.controller.controls && panel.controller.controls.mode === 1
+          visible: !!panel.controller.reading && panel.controller.reading.mode === 1
           Layout.fillWidth: true
           spacing: panel.dp(6)
 
@@ -327,18 +361,75 @@ Ui.PopupCard {
 
           Segments {
             compact: true
-            options: ["cozy", "dynamic", "general", "ultra"]
-              .filter(key => panel.controller.controls && panel.controller.controls.levels[key] !== undefined)
-              .map(key => ({title: key, action: key, value: panel.controller.controls.levels[key]}))
-            chosen: panel.controller.controls ? panel.controller.controls.level : -1
+            options: panel.ancLevels
+            chosen: panel.controller.reading ? panel.controller.reading.level : -1
             enabled: !panel.controller.controlBusy
-            onPicked: action => panel.controller.refresh(action)
+            onPicked: action => panel.controller.sendAction(action)
+          }
+        }
+
+        Setting {
+          visible: !!panel.controller.reading && panel.controller.reading.mode === 2
+          enabled: !panel.controller.controlBusy
+          title: panel.strings.t("voiceBoost")
+          detail: panel.strings.t("voiceBoostHint")
+          selected: panel.controller.reading && panel.controller.reading.level === 1
+          onClicked: panel.controller.sendAction(selected ? "awareness" : "voiceBoost")
+        }
+      }
+
+      // ── Audio Quality: Live PipeWire Codec + Hardware EQ ───────────────
+      ColumnLayout {
+        visible: !panel.settingsOpen && panel.controller.connected && (panel.a2dpCodecOptions.length > 0 || panel.controller.hasSetting("eq_preset"))
+        Layout.fillWidth: true
+        spacing: panel.dp(7)
+
+        SectionTitle { text: panel.strings.t("audioQuality") }
+
+        RowLayout {
+          visible: panel.a2dpCodecOptions.length > 0
+          Layout.fillWidth: true
+          spacing: panel.dp(6)
+
+          Copy {
+            visible: parent.width >= panel.dp(340)
+            text: panel.strings.t("codecLabel")
+            color: panel.muted
+          }
+
+          Segments {
+            compact: true
+            options: panel.a2dpCodecOptions
+            chosen: panel.activeCodecIndex
+            enabled: !panel.controller.controlBusy
+            onPicked: profile => panel.controller.setCodec(profile)
+          }
+        }
+
+        RowLayout {
+          visible: panel.controller.hasSetting("eq_preset")
+          Layout.fillWidth: true
+          spacing: panel.dp(6)
+
+          Copy {
+            visible: parent.width >= panel.dp(340)
+            text: panel.strings.t("eqLabel")
+            color: panel.muted
+          }
+
+          Segments {
+            compact: true
+            options: panel.eqPresets
+            chosen: panel.controller.settingsState.eq_preset ?? -1
+            enabled: !panel.controller.controlBusy
+            onPicked: action => panel.controller.sendAction(action)
           }
         }
       }
 
+      // ── Spatial Audio ──────────────────────────────────────────────────
       ColumnLayout {
-        visible: !panel.settingsOpen && panel.controller.supportsControls && panel.controller.hasSetting("spatial")
+        visible: !panel.settingsOpen && panel.controller.hasSetting("spatial")
         Layout.fillWidth: true
         spacing: panel.dp(7)
 
@@ -348,7 +439,7 @@ Ui.PopupCard {
           options: panel.spatialModes
           chosen: panel.controller.settingsState.spatial ?? -1
           enabled: !panel.controller.controlBusy
-          onPicked: action => panel.controller.refresh(action)
+          onPicked: action => panel.controller.sendAction(action)
         }
 
         Copy {
@@ -359,6 +450,7 @@ Ui.PopupCard {
         }
       }
 
+      // ── Settings Sub-Page (Audio Locks, Firmware Quality, Earbud Toggles)
       ColumnLayout {
         visible: panel.settingsOpen
         Layout.fillWidth: true
@@ -372,49 +464,83 @@ Ui.PopupCard {
           onClicked: panel.showSettings(false)
         }
 
+        SectionTitle { text: panel.strings.t("audioQualitySettings") }
+
+        Setting {
+          title: panel.strings.t("hifiLock")
+          detail: panel.strings.t("hifiLockHint")
+          selected: panel.controller.prefs.hifi_lock === true
+          onClicked: panel.controller.setPreference("hifi_lock", !selected)
+        }
+
+        Setting {
+          visible: panel.controller.hasSetting("sound_quality")
+          enabled: !panel.controller.controlBusy
+          title: panel.strings.t("ldacPriority")
+          detail: panel.strings.t("ldacPriorityHint")
+          selected: panel.controller.settingsState.sound_quality === 1
+          onClicked: panel.controller.sendAction(selected ? "quality:0" : "quality:1")
+        }
+
+        Setting {
+          visible: panel.controller.hasSetting("low_latency")
+          enabled: !panel.controller.controlBusy
+          title: panel.strings.t("lowLatency")
+          detail: panel.strings.t("lowLatencyHint")
+          selected: panel.controller.settingsState.low_latency === 1
+          onClicked: panel.controller.sendAction(selected ? "lowLatency:0" : "lowLatency:1")
+        }
+
         SectionTitle { text: panel.strings.t("deviceSettings") }
 
         Repeater {
           model: [
-            {title: "headMotion", hint: "headMotionHint"},
-            {title: "wear", hint: "wearHint"},
-            {title: "singleAnc", hint: "singleAncHint"}
+            {key: "wear", title: "wear", hint: "wearHint", act: "wear"},
+            {key: "single_anc", title: "singleAnc", hint: "singleAncHint", act: "singleAnc"},
+            {key: "head_motion", title: "headMotion", hint: "headMotionHint", act: "headMotion"},
+            {key: "dual_connect", title: "dualConnect", hint: "dualConnectHint", act: "dualConnect"}
           ]
           Setting {
             required property var modelData
-            visible: panel.controller.supportsControls && panel.controller.hasSetting(modelData.title)
+            visible: panel.controller.hasSetting(modelData.key)
             enabled: !panel.controller.controlBusy
             title: panel.strings.t(modelData.title)
             detail: panel.strings.t(modelData.hint)
-            selected: panel.controller.settingsState[modelData.title] === 1
-            onClicked: panel.controller.refresh(modelData.title + (selected ? ":0" : ":1"))
+            selected: panel.controller.settingsState[modelData.key] === 1
+            onClicked: panel.controller.sendAction(modelData.act + (selected ? ":0" : ":1"))
           }
         }
 
-        Repeater {
-          model: panel.automation
-          Setting {
-            required property var modelData
-            visible: panel.controller.snapshot?.model === "freebuds7i"
-              && (modelData.title !== "media" || panel.controller.hasSetting("wear"))
-            enabled: modelData.title !== "media" || panel.controller.settingsState.wear === 1
-            title: panel.strings.t(modelData.title)
-            detail: panel.strings.t(!enabled ? "mediaDisabledHint" : modelData.hint)
-            selected: panel.controller.snapshot?.preferences[modelData.title] === true
-            onClicked: panel.controller.setPreference(modelData.title, !selected)
-          }
+        Setting {
+          title: panel.strings.t("reconnect")
+          detail: panel.strings.t("reconnectHint")
+          selected: panel.controller.prefs.reconnect === true
+          onClicked: panel.controller.setPreference("reconnect", !selected)
         }
 
         Action {
-          visible: !!panel.controller.earbuds
+          visible: !!panel.controller.earbuds || !!panel.controller.address
           Layout.fillWidth: true
           enabled: !panel.controller.busy
           text: panel.strings.t(panel.controller.connected ? "disconnect" : "connect")
           iconText: "\u{F00AF}"
           onClicked: panel.controller.setConnection()
         }
+
+        Copy {
+          visible: !!panel.controller.snap
+          Layout.fillWidth: true
+          color: panel.muted
+          font.pixelSize: Commons.Style.font.caption
+          text: panel.controller.snap
+            ? panel.strings.t("engineFooter")
+                .arg((panel.controller.snap.sample_us / 1000).toFixed(1))
+                .arg(panel.controller.reading && panel.controller.reading.fw_ver ? (" · FW " + panel.controller.reading.fw_ver) : "")
+            : ""
+        }
       }
 
+      // ── Error & Playback Boost Warnings ────────────────────────────────
       Copy {
         visible: panel.controller.controlError !== ""
         Layout.fillWidth: true
@@ -423,6 +549,26 @@ Ui.PopupCard {
         text: panel.strings.t(panel.controller.controlError || "controlUnavailable")
       }
 
+      RowLayout {
+        visible: !panel.settingsOpen && panel.controller.playbackVolumePercent > 100
+        Layout.fillWidth: true
+        spacing: panel.dp(8)
+
+        Copy {
+          Layout.fillWidth: true
+          wrapMode: Text.WordWrap
+          color: panel.warning
+          text: panel.strings.t("playbackBoost").arg(
+            Commons.I18n.formatNumber(panel.controller.playbackVolumePercent))
+        }
+
+        Action {
+          text: panel.strings.t("removeBoost")
+          onClicked: panel.controller.removePlaybackBoost()
+        }
+      }
+
+      // ── Footer Action Bar ──────────────────────────────────────────────
       Rectangle {
         visible: !panel.settingsOpen
         Layout.fillWidth: true
@@ -444,7 +590,7 @@ Ui.PopupCard {
             Copy { text: panel.strings.t("audioOutput"); color: panel.muted }
             Copy {
               Layout.fillWidth: true
-              text: panel.strings.t("activeOutput")
+              text: panel.outputLabel()
               font.weight: Font.DemiBold
               elide: Text.ElideRight
             }
@@ -454,12 +600,12 @@ Ui.PopupCard {
             visible: !panel.controller.activeOutput
             Layout.fillWidth: true
             enabled: !panel.controller.busy && (!panel.controller.connected || !!panel.controller.audioSink)
-            text: panel.strings.t(!panel.controller.earbuds ? "settings"
+            text: panel.strings.t(!panel.controller.earbuds && !panel.controller.address ? "settings"
               : !panel.controller.connected ? "connect"
               : panel.controller.audioSink ? "selectOutput" : "connected")
             iconText: panel.controller.audioSink ? "\u{F02CB}" : "\u{F00AF}"
             onClicked: {
-              if (!panel.controller.earbuds) panel.controller.openBluetoothSettings()
+              if (!panel.controller.earbuds && !panel.controller.address) panel.controller.openBluetoothSettings()
               else if (!panel.controller.connected) panel.controller.setConnection()
               else if (panel.controller.audioSink) panel.controller.useAudioOutput()
             }
@@ -467,7 +613,7 @@ Ui.PopupCard {
 
           Action {
             id: settingsButton
-            visible: !!panel.controller.earbuds
+            visible: !!panel.controller.earbuds || !!panel.controller.address
             text: panel.strings.t("deviceSettings")
             iconText: "\u{F0493}"
             onClicked: panel.showSettings(true)
@@ -603,7 +749,7 @@ Ui.PopupCard {
           Layout.preferredWidth: 1
           Layout.minimumWidth: 0
           implicitHeight: panel.dp(group.compact ? 29 : 36)
-          text: panel.strings.t(modelData.title)
+          text: modelData.rawLabel ? String(modelData.title) : panel.strings.t(modelData.title)
           hoverEnabled: true
           focusPolicy: Qt.StrongFocus
           Accessible.role: Accessible.RadioButton

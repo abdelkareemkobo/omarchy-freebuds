@@ -1,0 +1,769 @@
+namespace freebuds_host;
+
+// Pure-Blood Huawei FreeBuds 7i daemon + PipeWire Hi-Fi audio controller.
+// Replaces BOTH `freebudsd.py` (30 MiB) and `freebudsctl.py` (31 MiB) with ONE ~2 MiB Blood binary.
+// Uses `linear struct RfcommLink` so RFCOMM socket descriptors can never leak.
+
+extern service BtRfcomm {
+    fn connect(addr_ptr: [u8], channel: u8, timeout_ms: i32) -> i32 = "bt_rfcomm_connect";
+    fn send(fd: i32, buf: [u8], timeout_ms: i32) -> i32 = "bt_rfcomm_send";
+    fn recv(fd: i32, mut buf: [u8], timeout_ms: i32) -> i32 = "bt_rfcomm_recv";
+    fn close(fd: i32) = "bt_rfcomm_close";
+}
+
+@derive(std.Eq, std.Show)
+pub enum RfcommError {
+    ConnectFailed { code: i32 },
+    IoFailed { code: i32 },
+    Timeout,
+    Closed,
+    InvalidAction { action: str },
+}
+
+pub linear struct RfcommLink {
+    pub fd: i32,
+    pub rx: std.bytes.Bytes,
+}
+
+pub fn rfcomm_open(addr: str, channel: u8, timeout_ms: i32) -> RfcommLink needs { BtRfcomm } fails { RfcommError } {
+    let raw: [u8] = addr
+    let fd = BtRfcomm.connect(raw, channel, timeout_ms)
+    if fd < 0i32 {
+        fail RfcommError.ConnectFailed { code: fd }
+    }
+    RfcommLink {
+        fd: fd,
+        rx: std.bytes.Bytes.with_capacity(2048u64),
+    }
+}
+
+pub fn rfcomm_close(move link: RfcommLink) needs { BtRfcomm } {
+    let RfcommLink { fd, rx: _ } = link
+    BtRfcomm.close(fd)
+}
+
+priv fn rfcomm_pop_frame(mut link: RfcommLink) -> Option<freebuds_proto.ParsedFrame> {
+    let raw: [u8] = link.rx.view_of()
+    let (consumed, fr) = freebuds_proto.extract_next_frame(raw)
+    if consumed > 0u64 {
+        let rem = raw.len() - consumed
+        if rem == 0u64 {
+            link.rx.clear()
+        } else {
+            let tail: Vec<u8> = Vec.with_capacity(rem)
+            let i: u64 = consumed
+            while i < raw.len() { tail.push(raw[i]); i += 1u64 }
+            link.rx.clear()
+            link.rx.push_bytes(tail)
+        }
+    }
+    fr
+}
+
+pub fn rfcomm_request(
+    mut link: RfcommLink,
+    packet: [u8],
+    expect_cmd: u16,
+    expect_feat: Option<u8>,
+    timeout_ms: i32,
+) -> Vec<freebuds_proto.TlvField> needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
+    let sent = BtRfcomm.send(link.fd, packet, timeout_ms)
+    if sent < 0i32 {
+        fail RfcommError.IoFailed { code: sent }
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000u64
+    let tmp: Vec<u8> = Vec.with_capacity(512u64)
+    let zi: u64 = 0u64
+    while zi < 512u64 { tmp.push(0u8); zi += 1u64 }
+
+    while true {
+        while rfcomm_pop_frame(mut link) is .Some(fr) {
+            if fr.cmd == expect_cmd {
+                if freebuds_proto.decode_tlvs(fr.payload) is .Some(tlvs) {
+                    let ok_feat = match expect_feat {
+                        .None => true
+                        .Some(fid) => {
+                            match freebuds_proto.find_tlv(tlvs, 1u8) {
+                                .Some(v) => v.len() == 1u64 && v[0] == fid
+                                .None => false
+                            }
+                        }
+                    }
+                    if ok_feat {
+                        return tlvs
+                    }
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail RfcommError.Timeout
+        }
+        let rem_ms = ((deadline_ns - now) / 1000000u64).to_i32()
+        let wait_ms = if rem_ms < 20i32 { 20i32 } else { rem_ms }
+        let n = BtRfcomm.recv(link.fd, mut tmp, wait_ms)
+        if n == 0i32 { fail RfcommError.Closed }
+        if n < 0i32 {
+            if n == -110i32 { fail RfcommError.Timeout }
+            fail RfcommError.IoFailed { code: n }
+        }
+        let n_u = n.to_u64()
+        let k: u64 = 0u64
+        while k < n_u { link.rx.push_byte(tmp[k]); k += 1u64 }
+    }
+    fail RfcommError.Timeout
+}
+
+// --- Helpers ---
+
+priv fn trim_ws(s: str) -> str {
+    let raw: [u8] = s
+    let a: u64 = 0u64
+    let b = raw.len()
+    while a < b && (raw[a] == 32u8 || raw[a] == 9u8 || raw[a] == 10u8 || raw[a] == 13u8) { a += 1u64 }
+    while b > a && (raw[b - 1u64] == 32u8 || raw[b - 1u64] == 9u8 || raw[b - 1u64] == 10u8 || raw[b - 1u64] == 13u8) { b -= 1u64 }
+    s[a..b].clone()
+}
+
+priv fn utf8_opt(raw: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn run_cmd(program: str, args: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: timeout_ms * 1000000u64,
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        .Some(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+priv fn hex_nibble_opt(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { .Some(c - 48u8) }
+    else if c >= 65u8 && c <= 70u8 { .Some(c - 55u8) }
+    else if c >= 97u8 && c <= 102u8 { .Some(c - 87u8) }
+    else { .None }
+}
+
+priv fn parse_spaced_hex(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        if raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8 {
+            i += 1u64
+            continue
+        }
+        if hex_nibble_opt(raw[i]) is .Some(hi) {
+            if hex_nibble_opt(raw[i + 1u64]) is .Some(lo) {
+                out.push((hi << 4u8) | lo)
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rfcomm_query_opt(
+    mut link: RfcommLink,
+    pkt: [u8],
+    cmd: u16,
+    feat: Option<u8>,
+    timeout_ms: i32,
+) -> Option<Vec<freebuds_proto.TlvField>> needs { BtRfcomm, std.sys.Clock } {
+    try { .Some(rfcomm_request(mut link, pkt, cmd, feat, timeout_ms)?) } catch {
+        RfcommError.ConnectFailed { .. } => .None
+        RfcommError.IoFailed { .. } => .None
+        RfcommError.Timeout => .None
+        RfcommError.Closed => .None
+        RfcommError.InvalidAction { .. } => .None
+    }
+}
+
+priv fn read_full_state(mut link: RfcommLink) -> freebuds_proto.ReadingSnapshot needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
+    let rd = freebuds_proto.empty_reading()
+    let mode_tlvs = rfcomm_request(mut link, freebuds_proto.pkt_read_mode(), freebuds_proto.CMD_READ_MODE, .None, 1200i32)?
+    if freebuds_proto.parse_mode_response(mode_tlvs) is .Some((m, lv)) {
+        rd.mode = m
+        rd.level = lv
+    }
+
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_battery(), freebuds_proto.CMD_BATTERY, .None, 900i32) is .Some(bt) {
+        rd.batteries = freebuds_proto.parse_battery_response(bt)
+    }
+
+    // Standard 7i feature queries
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_spatial(), freebuds_proto.CMD_FEATURE, .Some(0x18u8), 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 2u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 2u8 { rd.settings.spatial = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_head_motion(), freebuds_proto.CMD_FEATURE, .Some(0x0Bu8), 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 2u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.head_motion = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_wear(), freebuds_proto.CMD_WEAR_READ, .None, 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 1u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.wear = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_single_anc(), freebuds_proto.CMD_FEATURE, .Some(0x05u8), 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 2u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.single_anc = v[0].to_i32() }
+        }
+    }
+
+    // Audio Quality Priority (LDAC unlock), Low-Latency, Hardware EQ, Dual-Connect & FW Version
+    let sq_tlvs: Option<Vec<freebuds_proto.TlvField>> = match rfcomm_query_opt(mut link, freebuds_proto.pkt_read_sound_quality(), freebuds_proto.CMD_QUALITY_READ, .None, 550i32) {
+        .Some(t) => .Some(t)
+        .None => rfcomm_query_opt(mut link, freebuds_proto.pkt_read_sound_quality_alt(), freebuds_proto.CMD_QUALITY_READ, .None, 550i32)
+    }
+    if sq_tlvs is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 2u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.sound_quality = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_low_latency(), freebuds_proto.CMD_LOW_LATENCY, .None, 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 2u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.low_latency = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_eq(), freebuds_proto.CMD_EQ_READ, .None, 650i32) is .Some(tlvs) {
+        freebuds_proto.parse_eq_response(tlvs, mut rd.settings)
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_dual_connect(), freebuds_proto.CMD_DUAL_READ, .None, 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 1u8) is .Some(v) {
+            if v.len() == 1u64 && v[0] <= 1u8 { rd.settings.dual_connect = v[0].to_i32() }
+        }
+    }
+    if rfcomm_query_opt(mut link, freebuds_proto.pkt_read_info(), freebuds_proto.CMD_INFO, .None, 550i32) is .Some(tlvs) {
+        if freebuds_proto.find_tlv(tlvs, 7u8) is .Some(v) {
+            rd.fw_ver = utf8_opt(v) ?? ""
+        }
+    }
+
+    rd.confirmed = true
+    rd
+}
+
+priv fn apply_rfcomm_action(address: str, action: str) -> freebuds_proto.ReadingSnapshot needs { BtRfcomm, std.sys.Clock } fails { RfcommError } {
+    let link = rfcomm_open(address, 1u8, 2000i32)?
+    defer rfcomm_close(move link)
+
+    let wrote_mode = false
+    let want_mode: u8 = 0u8
+    let want_level: u8 = 0u8
+    let check_level = false
+
+    if action == "off" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(0u8, 0u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 0u8
+    } else if action == "anc" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(1u8, 255u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 1u8
+    } else if action == "awareness" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(2u8, 255u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 2u8
+    } else if action == "voiceBoost" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(2u8, 1u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 2u8; want_level = 1u8; check_level = true
+    } else if action == "cozy" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(1u8, 0u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 1u8; want_level = 0u8; check_level = true
+    } else if action == "dynamic" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(1u8, 1u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 1u8; want_level = 1u8; check_level = true
+    } else if action == "general" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(1u8, 2u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 1u8; want_level = 2u8; check_level = true
+    } else if action == "ultra" {
+        let _ = rfcomm_request(mut link, freebuds_proto.pkt_write_anc_mode(1u8, 3u8), freebuds_proto.CMD_WRITE_MODE, .None, 1200i32)?
+        wrote_mode = true; want_mode = 1u8; want_level = 3u8; check_level = true
+    } else if action == "spatial:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_spatial(0u8), freebuds_proto.CMD_FEATURE, .Some(0x18u8), 650i32)
+    } else if action == "spatial:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_spatial(1u8), freebuds_proto.CMD_FEATURE, .Some(0x18u8), 650i32)
+    } else if action == "spatial:2" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_spatial(2u8), freebuds_proto.CMD_FEATURE, .Some(0x18u8), 650i32)
+    } else if action == "headMotion:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_head_motion(false), freebuds_proto.CMD_FEATURE, .Some(0x0Bu8), 650i32)
+    } else if action == "headMotion:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_head_motion(true), freebuds_proto.CMD_FEATURE, .Some(0x0Bu8), 650i32)
+    } else if action == "wear:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_wear(false), freebuds_proto.CMD_WEAR_WRITE, .None, 650i32)
+    } else if action == "wear:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_wear(true), freebuds_proto.CMD_WEAR_WRITE, .None, 650i32)
+    } else if action == "singleAnc:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_single_anc(false), freebuds_proto.CMD_FEATURE, .Some(0x05u8), 650i32)
+    } else if action == "singleAnc:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_single_anc(true), freebuds_proto.CMD_FEATURE, .Some(0x05u8), 650i32)
+    } else if action == "quality:1" {
+        // Sound Quality Priority (LDAC unlock): Huawei firmware also likes Spatial Audio off for LDAC
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_sound_quality(true), freebuds_proto.CMD_QUALITY_WRITE, .None, 800i32)
+    } else if action == "quality:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_sound_quality(false), freebuds_proto.CMD_QUALITY_WRITE, .None, 800i32)
+    } else if action == "lowLatency:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_low_latency(true), freebuds_proto.CMD_LOW_LATENCY, .None, 800i32)
+    } else if action == "lowLatency:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_low_latency(false), freebuds_proto.CMD_LOW_LATENCY, .None, 800i32)
+    } else if action == "eq:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(1u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
+    } else if action == "eq:2" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(2u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
+    } else if action == "eq:3" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(3u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
+    } else if action == "eq:9" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_eq_preset(9u8), freebuds_proto.CMD_EQ_WRITE, .None, 700i32)
+    } else if action == "dualConnect:1" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_dual_connect(true), freebuds_proto.CMD_DUAL_WRITE, .None, 700i32)
+    } else if action == "dualConnect:0" {
+        let _ = rfcomm_query_opt(mut link, freebuds_proto.pkt_write_dual_connect(false), freebuds_proto.CMD_DUAL_WRITE, .None, 700i32)
+    } else if action != "status" {
+        fail RfcommError.InvalidAction { action: action.clone() }
+    }
+
+    let rd = read_full_state(mut link)?
+    if wrote_mode {
+        rd.confirmed = rd.mode == want_mode && (!check_level || rd.level == want_level)
+    }
+    rd
+}
+
+// --- BlueZ & PipeWire Discovery + Preferences ---
+
+priv fn prefs_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) => if !v.is_empty() { v } else {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            "$home/.local/state"
+        }
+        .None => {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            "$home/.local/state"
+        }
+    }
+    "$base/kobo-freebuds/preferences.json"
+}
+
+priv fn load_prefs() -> freebuds_proto.PrefsSnapshot needs { std.sys.Env, std.sys.Fs } {
+    let def = freebuds_proto.PrefsSnapshot {
+        reconnect: false,
+        media: false,
+        hifi_lock: true,
+        preferred_codec: "",
+    }
+    let path = prefs_path()
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return def
+        std.Malformed { .. } => return def
+    }
+    let raw: [u8] = txt
+    let cur = std.json.Cursor.new(raw)
+    let rec = try { cur.bool_or("reconnect", false)? } catch { std.json.Bad { .. } => false }
+    let med = try { cur.bool_or("media", false)? } catch { std.json.Bad { .. } => false }
+    let hfl = try { cur.bool_or("hifi_lock", true)? } catch { std.json.Bad { .. } => true }
+    let pcod_opt: Option<str> = try { cur.opt_str("preferred_codec")? } catch { std.json.Bad { .. } => .None }
+    let pcod = pcod_opt ?? ""
+    freebuds_proto.PrefsSnapshot {
+        reconnect: rec,
+        media: med,
+        hifi_lock: hfl,
+        preferred_codec: pcod,
+    }
+}
+
+priv fn save_prefs(p: freebuds_proto.PrefsSnapshot) needs { std.sys.Env, std.sys.Fs } {
+    let path = prefs_path()
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { NotFound { .. } => .None }
+    if parent_opt is .Some(dir) {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let encoded = std.json.encode(p)
+    let bytes: [u8] = encoded
+    let _ = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn json_field_opt(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { cur.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_data_str(obj: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try {
+        let f = obj.field(key)?
+        .Some(f.field("data")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    opt ?? ""
+}
+
+priv fn json_data_bool(obj: std.json.Cursor, key: str) -> bool {
+    try {
+        let f = obj.field(key)?
+        f.field("data")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn json_read_fdee_bytes(dev: std.json.Cursor) -> Option<Vec<u8>> {
+    let sd = json_field_opt(dev, "ServiceData")?
+    let sd_data = json_field_opt(sd, "data")?
+    let fdee = json_field_opt(sd_data, "0000fdee-0000-1000-8000-00805f9b34fb")?
+    let arr = json_field_opt(fdee, "data")?
+    let out: Vec<u8> = []
+    let it = arr
+    while true {
+        let el: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(item) = el else { break }
+        let v: Option<u64> = try { .Some(item.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        if v is .Some(b) {
+            if b <= 255u64 { out.push(b.to_u8()) }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub struct BluezDeviceInfo {
+    pub path: str,
+    pub address: str,
+    pub name: str,
+    pub connected: bool,
+    pub has_nearby: bool,
+    pub nearby: freebuds_proto.BatteriesSnapshot,
+    pub nearby_lid: str,
+}
+
+priv fn query_bluez_freebuds() -> Option<BluezDeviceInfo> needs { std.sys.Process } {
+    let raw = run_cmd(
+        "busctl",
+        ["call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "--json=short"],
+        2000u64,
+    )?
+    let raw_b: [u8] = raw
+    let root = std.json.Cursor.new(raw_b)
+    let objs_opt: Option<std.json.Cursor> = try {
+        let d_arr = root.field("data")?
+        .Some(d_arr.index(0u64)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(objs) = objs_opt else { return .None }
+    let it = objs
+    while true {
+        let nf: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => .None }
+        let .Some(fld) = nf else { break }
+        if json_field_opt(fld.value, "org.bluez.Device1") is .Some(dev) {
+            if json_data_bool(dev, "Paired") {
+                let name = json_data_str(dev, "Name")
+                if name.contains("FreeBuds") || name.contains("FreeClip") || name.contains("FreeLace") || name.contains("FreeArc") {
+                    let addr = json_data_str(dev, "Address")
+                    let conn = json_data_bool(dev, "Connected")
+                    let obj_path = utf8_opt(fld.key_raw) ?? ""
+                    let has_nb = false
+                    let nb_bat = freebuds_proto.empty_batteries()
+                    let nb_lid = ""
+                    if !conn {
+                        if json_read_fdee_bytes(dev) is .Some(fdee_raw) {
+                            if freebuds_proto.decode_fdee_beacon(fdee_raw) is .Some((b, l)) {
+                                has_nb = true
+                                nb_bat = b
+                                nb_lid = l
+                            }
+                        }
+                    }
+                    return .Some(BluezDeviceInfo {
+                        path: obj_path,
+                        address: addr,
+                        name: name,
+                        connected: conn,
+                        has_nearby: has_nb,
+                        nearby: nb_bat,
+                        nearby_lid: nb_lid,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn enforce_hifi_lock(audio: freebuds_proto.AudioCardInfo, prefs: freebuds_proto.PrefsSnapshot) -> bool needs { std.sys.Process } {
+    if !prefs.hifi_lock || !audio.is_hfp || audio.card_name.is_empty() { return false }
+    let target = if !prefs.preferred_codec.is_empty() { prefs.preferred_codec.clone() } else { audio.best_hifi_profile.clone() }
+    if target.is_empty() || !target.starts_with("a2dp-sink") { return false }
+    run_cmd("pactl", ["set-card-profile", audio.card_name.clone(), target], 2000u64).is_some()
+}
+
+pub struct DaemonState {
+    pub path: str,
+    pub address: str,
+    pub name: str,
+    pub model: str,
+    pub has_reading: bool,
+    pub last_reading: freebuds_proto.ReadingSnapshot,
+    pub prefs: freebuds_proto.PrefsSnapshot,
+    pub status_error: str,
+}
+
+priv fn build_snapshot(mut st: DaemonState, poll_rfcomm: bool) -> freebuds_proto.DeviceSnapshot needs { BtRfcomm, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let connected = false
+    let has_nearby = false
+    let nearby_bat = freebuds_proto.empty_batteries()
+    let nearby_lid = ""
+    let audio = freebuds_proto.empty_audio()
+
+    if query_bluez_freebuds() is .Some(bz) {
+        st.path = bz.path
+        st.address = bz.address
+        st.name = bz.name
+        st.model = "freebuds7i"
+        connected = bz.connected
+        has_nearby = bz.has_nearby
+        nearby_bat = bz.nearby
+        nearby_lid = bz.nearby_lid
+    }
+
+    if !st.address.is_empty() {
+        if connected {
+            if run_cmd("pactl", ["list", "cards"], 2000u64) is .Some(pc) {
+                audio = freebuds_proto.parse_pipewire_card(pc, st.address)
+                if enforce_hifi_lock(audio, st.prefs) {
+                    if run_cmd("pactl", ["list", "cards"], 2000u64) is .Some(pc2) {
+                        audio = freebuds_proto.parse_pipewire_card(pc2, st.address)
+                    }
+                }
+            }
+            if poll_rfcomm {
+                match try { apply_rfcomm_action(st.address, "status")? } {
+                    .Ok(rd) => {
+                        st.last_reading = rd
+                        st.has_reading = true
+                        st.status_error = ""
+                    }
+                    .Err(_) => {
+                        st.status_error = "rfcommUnavailable"
+                    }
+                }
+            }
+        } else {
+            st.has_reading = false
+            st.status_error = ""
+        }
+    }
+
+    let t1 = std.sys.Clock.now()
+    let us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    freebuds_proto.DeviceSnapshot {
+        address: st.address.clone(),
+        name: st.name.clone(),
+        model: st.model.clone(),
+        connected: connected,
+        busy: false,
+        has_reading: st.has_reading,
+        reading: freebuds_proto.ReadingSnapshot {
+            mode: st.last_reading.mode,
+            level: st.last_reading.level,
+            batteries: freebuds_proto.BatteriesSnapshot {
+                has_left: st.last_reading.batteries.has_left,
+                left_pct: st.last_reading.batteries.left_pct,
+                left_charging: st.last_reading.batteries.left_charging,
+                has_right: st.last_reading.batteries.has_right,
+                right_pct: st.last_reading.batteries.right_pct,
+                right_charging: st.last_reading.batteries.right_charging,
+                has_case: st.last_reading.batteries.has_case,
+                case_pct: st.last_reading.batteries.case_pct,
+                case_charging: st.last_reading.batteries.case_charging,
+            },
+            settings: freebuds_proto.SettingsSnapshot {
+                spatial: st.last_reading.settings.spatial,
+                head_motion: st.last_reading.settings.head_motion,
+                wear: st.last_reading.settings.wear,
+                single_anc: st.last_reading.settings.single_anc,
+                sound_quality: st.last_reading.settings.sound_quality,
+                low_latency: st.last_reading.settings.low_latency,
+                dual_connect: st.last_reading.settings.dual_connect,
+                eq_preset: st.last_reading.settings.eq_preset,
+                eq_name: st.last_reading.settings.eq_name.clone(),
+                eq_bands: st.last_reading.settings.eq_bands.clone(),
+            },
+            fw_ver: st.last_reading.fw_ver.clone(),
+            confirmed: st.last_reading.confirmed,
+        },
+        has_nearby: has_nearby,
+        nearby: nearby_bat,
+        nearby_lid: nearby_lid,
+        audio: audio,
+        prefs: freebuds_proto.PrefsSnapshot {
+            reconnect: st.prefs.reconnect,
+            media: st.prefs.media,
+            hifi_lock: st.prefs.hifi_lock,
+            preferred_codec: st.prefs.preferred_codec.clone(),
+        },
+        status_error: st.status_error.clone(),
+        sample_us: us,
+    }
+}
+
+priv fn emit_snapshot(snap: freebuds_proto.DeviceSnapshot, mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    let line = std.json.encode(snap)
+    out.clear()
+    out.push_str(line)
+    out.push_byte(10u8)
+    try { std.sys.Stdio.write_out_or_broken_pipe(out.view_of())? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn handle_command(mut st: DaemonState, cmd: str, mut out: std.bytes.Bytes) -> bool needs { BtRfcomm, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if cmd == "poll" || cmd == "status" {
+        let snap = build_snapshot(mut st, true)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd == "quick" {
+        let snap = build_snapshot(mut st, false)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd.starts_with("set ") {
+        let action = trim_ws(cmd[4u64..cmd.len()].clone())
+        if !st.address.is_empty() && !action.is_empty() {
+            match try { apply_rfcomm_action(st.address, action)? } {
+                .Ok(rd) => {
+                    let confirmed = rd.confirmed
+                    st.last_reading = rd
+                    st.has_reading = true
+                    st.status_error = if confirmed { "" } else { "modeUnconfirmed" }
+                }
+                .Err(_) => {
+                    st.status_error = "controlUnavailable"
+                }
+            }
+        }
+        let snap = build_snapshot(mut st, false)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd.starts_with("codec ") {
+        let prof = trim_ws(cmd[6u64..cmd.len()].clone())
+        if !st.address.is_empty() && !prof.is_empty() {
+            let norm = st.address.replace(":", "_")
+            let card = "bluez_card.$norm"
+            let ok = run_cmd("pactl", ["set-card-profile", card, prof.clone()], 2000u64).is_some()
+            if ok && prof.starts_with("a2dp-sink") {
+                st.prefs.preferred_codec = prof
+                save_prefs(st.prefs)
+            }
+            st.status_error = if ok { "" } else { "codecSwitchFailed" }
+        }
+        let snap = build_snapshot(mut st, false)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd.starts_with("pref ") {
+        let rest = trim_ws(cmd[5u64..cmd.len()].clone())
+        if rest == "hifi_lock on" { st.prefs.hifi_lock = true; save_prefs(st.prefs) }
+        else if rest == "hifi_lock off" { st.prefs.hifi_lock = false; save_prefs(st.prefs) }
+        else if rest == "reconnect on" { st.prefs.reconnect = true; save_prefs(st.prefs) }
+        else if rest == "reconnect off" { st.prefs.reconnect = false; save_prefs(st.prefs) }
+        else if rest == "media on" { st.prefs.media = true; save_prefs(st.prefs) }
+        else if rest == "media off" { st.prefs.media = false; save_prefs(st.prefs) }
+        let snap = build_snapshot(mut st, false)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd == "connect" {
+        if !st.path.is_empty() {
+            let _ = run_cmd("busctl", ["call", "org.bluez", st.path.clone(), "org.bluez.Device1", "Connect"], 8000u64)
+        }
+        let snap = build_snapshot(mut st, true)
+        return emit_snapshot(snap, mut out)
+    }
+    if cmd == "disconnect" {
+        if !st.path.is_empty() {
+            let _ = run_cmd("busctl", ["call", "org.bluez", st.path.clone(), "org.bluez.Device1", "Disconnect"], 4000u64)
+        }
+        let snap = build_snapshot(mut st, false)
+        return emit_snapshot(snap, mut out)
+    }
+    true
+}
+
+priv fn run_daemon(mut st: DaemonState) needs { BtRfcomm, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let in_buf = std.bytes.Bytes.with_capacity(512u64)
+    let pending = std.bytes.Bytes.with_capacity(512u64)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        in_buf.clear()
+        let n = try { std.sys.Stdio.read_in(mut in_buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        pending.push_bytes(in_buf.view_of())
+
+        let consumed: u64 = 0u64
+        let raw: [u8] = pending.view_of()
+        let i: u64 = 0u64
+        while i < raw.len() {
+            if raw[i] == 10u8 {
+                let line = trim_ws(utf8_opt(raw[consumed..i]) ?? "")
+                if line == "quit" || line == "exit" { return }
+                if !line.is_empty() {
+                    if !handle_command(mut st, line, mut out) { return }
+                }
+                consumed = i + 1u64
+            }
+            i += 1u64
+        }
+        if consumed > 0u64 {
+            let rem = raw.len() - consumed
+            if rem == 0u64 {
+                pending.clear()
+            } else {
+                let tail: Vec<u8> = Vec.with_capacity(rem)
+                let ti: u64 = consumed
+                while ti < raw.len() { tail.push(raw[ti]); ti += 1u64 }
+                pending.clear()
+                pending.push_bytes(tail)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, BtRfcomm } {
+        let args = std.os.args()
+        let st = DaemonState {
+            path: "",
+            address: "",
+            name: "",
+            model: "freebuds7i",
+            has_reading: false,
+            last_reading: freebuds_proto.empty_reading(),
+            prefs: load_prefs(),
+            status_error: "",
+        }
+        if args.len() > 0u64 && args[0] == "daemon" {
+            run_daemon(mut st)
+        } else if args.len() >= 2u64 && args[0] == "set" {
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            let _ = build_snapshot(mut st, false)
+            let _ = handle_command(mut st, "set ${args[1]}", mut out)
+        } else if args.len() >= 2u64 && args[0] == "codec" {
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            let _ = build_snapshot(mut st, false)
+            let _ = handle_command(mut st, "codec ${args[1]}", mut out)
+        } else {
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            let snap = build_snapshot(mut st, true)
+            let _ = emit_snapshot(snap, mut out)
+        }
+        0u8
+    }
+}
